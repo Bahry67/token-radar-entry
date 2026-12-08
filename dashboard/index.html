@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — protocols with no token yet, ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="mark" aria-hidden="true"></div>
+    <div>
+      <h1>Token Launch Radar</h1>
+      <p class="tag">Protocols that record no token yet, ranked by implied launch value — with a farm plan for each.</p>
+    </div>
+  </div>
+  <div class="stats" id="stats"></div>
+</header>
+
+<section class="controls" aria-label="Board filters">
+  <label class="ctl grow">Search
+    <input id="q" type="search" placeholder="Name, slug, category or chain…" autocomplete="off">
+  </label>
+  <label class="ctl">Category
+    <select id="cat"></select>
+  </label>
+  <label class="ctl">Chain
+    <select id="chain"></select>
+  </label>
+  <label class="ctl check">
+    <input id="watchOnly" type="checkbox">
+    <span>Watchlist only</span>
+  </label>
+  <button id="reset" type="button">Reset filters</button>
+</section>
+
+<p class="showing" id="showing" role="status"></p>
+
+<main class="boardwrap">
+  <table id="board">
+    <thead>
+      <tr>
+        <th data-sort="rank" class="num sortable">Rank</th>
+        <th data-sort="name" class="sortable">Protocol</th>
+        <th data-sort="category" class="sortable">Category</th>
+        <th>Chains</th>
+        <th data-sort="tvl_usd" class="num sortable">TVL</th>
+        <th data-sort="change_7d" class="num sortable">7d</th>
+        <th data-sort="age_days" class="num sortable">Tokenless age</th>
+        <th data-sort="implied_value_usd" class="num sortable">Implied value</th>
+        <th class="barcol">Value scale</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p class="empty" id="empty" hidden>No protocol matches these filters. Try widening the category or chain, or reset the filters.</p>
+</main>
+
+<section class="method" id="method">
+  <h2>How the implied value is built</h2>
+  <p>Every value on this board comes from the sealed snapshot's own figures — nothing is hardcoded by name:</p>
+  <p class="formula">implied value = TVL × category multiple × momentum × age factor × breadth</p>
+  <ul>
+    <li><strong>Category multiple</strong> — fully-diluted value a dollar of TVL tends to support. Trading-fee categories price richer (Derivatives 1.8×, Dexs 1.6×, Prediction Market 2.0×) than passive yield (Yield 1.1×) or bridges (0.8–0.9×), because fees, not parked capital, are what a token captures.</li>
+    <li><strong>Momentum</strong> — 1 + 0.5 × the 7-day TVL change (clamped to −40%…+60%). A protocol growing 20% this week is priced 10% richer than its TVL alone suggests. Unreported growth counts as neutral.</li>
+    <li><strong>Age factor</strong> — 0.85 + 0.30 × (1 − e<sup>−age/365</sup>). A year tokenless adds launch pressure and a track record to price; the effect saturates near 1.15× instead of growing forever.</li>
+    <li><strong>Breadth</strong> — +2% per extra chain, capped at +20%. Multi-chain presence is distribution a future token can actually use.</li>
+  </ul>
+  <p>Only protocols whose snapshot record shows <em>no token</em> (no market cap, no CoinGecko id, no symbol) are ranked, and wrapped or staked products of tokens that already trade (a wrapped-BTC ticker, an exchange's staked ETH) are excluded by name and category, as are exchanges and versioned pools. Protocols whose token already trades are counted and set aside — this board is for launches still to come. The house watchlist (TVL ≥ $50M, no token, not a wrapped or staked product) is covered in full and marked <span class="wtag">W</span>; the rest of the board is the highest-TVL tokenless protocols below that floor — the early radar. Chips flag what a farmer scans for: <strong>HOT</strong> (≥ +10% TVL this week), <strong>2Y+ TOKENLESS</strong>, and multi-chain breadth.</p>
+  <h2>How to read this board</h2>
+  <p>Rank is the model's claim, not a prediction: it says what a token <em>would</em> be worth if the protocol's record stayed as it is, never whether or when one is issued. Click any row for the full math and the farm plan. Farm steps describe what farmers typically do to be visible to a future distribution, with realistic costs and time budgets; they are not financial advice and nothing here promises an airdrop.</p>
+</section>
+
+<footer>
+  <p id="footmeta"></p>
+  <p>Implied values are this entry's model estimates from the snapshot figures. Protocols are described as recording no token on DefiLlama's record, which is not proof that none exists.</p>
+</footer>
+
+<div class="scrim" id="scrim" hidden>
+  <div class="detail" role="dialog" aria-modal="true" aria-labelledby="dname">
+    <button class="close" id="dclose" type="button" aria-label="Close detail">×</button>
+    <div id="dbody"></div>
+  </div>
+</div>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
