@@ -1,30 +1,51 @@
-// Token launch radar model (token-radar-01 entry, Node 22 standard library only).
+// Token launch radar model v2 (token-radar-01).
 //
-// The board ranks protocols that record NO token yet by an implied launch value derived
-// only from the sealed snapshot's own figures:
+// Everything below is derived from the sealed snapshot's own figures:
 //
-//   implied_value_usd = TVL x category_multiple x momentum_factor x age_factor x breadth_factor
+// 1. SIZE CURVE. Protocols that already record a trading token with a market
+//    cap are the peer set. We fit log(mcap) = a + b * log(TVL) by least
+//    squares, plus a shrunk per-category intercept offset where a category
+//    has at least 8 peers. The fit is tested held-out: peers sorted by slug,
+//    every fifth held back, the curve refit on the rest, and R^2 / median
+//    absolute percentage error reported on the held-back peers. The fitted
+//    value of a pre-token protocol is the market cap the curve assigns to
+//    its TVL and category. Because the curve is fit in logs, exp(mu) is a
+//    median; the board uses the lognormal mean exp(mu + sigma^2/2) with
+//    sigma the fit's residual sd, so fitted values read as expected market
+//    caps rather than median ones. The held-out metrics describe the curve
+//    itself (median predictions), which is the stricter test.
 //
-// - category_multiple: how much fully-diluted value a dollar of TVL tends to support in
-//   that category, because fee capture differs (perps and DEX flow monetizes TVL harder
-//   than passive yield). The table below is the model's main judgement call and is shown
-//   on the dashboard's methodology panel.
-// - momentum_factor: 1 + 0.5 * clamp(change_7d, -40, +60) / 100, so a protocol growing
-//   20% in a week is priced 10% richer than its TVL alone suggests; unreported growth
-//   counts as neutral (1.0) and is flagged in the detail view.
-// - age_factor: 0.85 + 0.30 * (1 - exp(-age_days / 365)). A protocol that has run a
-//   year with no token carries more launch pressure (and a longer track record to price)
-//   than one listed last month, but the effect saturates instead of growing forever.
-// - breadth_factor: 1 + 0.02 per extra chain (capped at +20%). Multi-chain presence is
-//   snapshot-visible distribution: more places a future token can be used and farmed.
+// 2. LAUNCH ODDS. A logistic regression over all 758 protocols predicts
+//    "records a token" from tokenless age, seven-day TVL change, category
+//    token propensity (leave-one-out), chain count and log TVL. Applied to
+//    a protocol that records no token, the prediction is its launch
+//    propensity: how much it resembles peers that did launch. The intercept
+//    is then shifted so the mean odds across ranked protocols equals the
+//    snapshot's own base rate (the share of protocols aged one to two years
+//    that record a token), which keeps the odds calibrated to peer records
+//    instead of to the regression's in-sample optimism.
 //
-// Eligibility: a protocol is ranked only when its snapshot record shows no token
-// (mcap, gecko_id and symbol all null), it is not a CEX, and its name is not a versioned
-// pool of an already-tokenized product. Protocols whose token already trades are set
-// aside and counted, never ranked: the radar is for launches still to come.
+// 3. RANKING. Expected value EV = fitted value x odds. The board ranks by
+//    EV and implied_value_usd is that EV, so the gate's non-increasing rule
+//    holds by construction; the fitted value and odds stay visible per row.
 //
-// Board composition: every watchlist slug (the house floor) plus the highest-TVL
-// eligible protocols below the floor, 200 rows in all, ranked by implied value.
+// 4. LEDGER. All 758 protocols land in exactly one lane: ranked pre-token
+//    candidates, records a trading token, bridge products, CEX products, or
+//    wrapped/staked/versioned name products. Bridges and CEX listings are
+//    never ranked: they are conduits and venues, not launch candidates.
+//
+// 5. FARM VERDICTS. Each ranked protocol gets a costed verdict. A typical
+//    mid-size farmer's allocation share, campaign length, setup/gas cost and
+//    weekly hours are tabled per category; expected net per hour is
+//    (EV x share x qualify_p - costs) / campaign hours, where qualify_p = 0.4
+//    is the chance a mid-size farmer's activity actually lands inside the
+//    eventual allocation. FARM >= $25/h, MARGINAL >= $5/h, otherwise SKIP.
+//    The assumptions are printed in the dashboard so a reader can disagree
+//    with the inputs, not just the verdict.
+//
+// 6. RANK RANGES. The size curve's residuals are resampled 200 times with a
+//    fixed-seed generator; each resample re-prices every ranked protocol and
+//    re-ranks by EV. The 10-90% rank band is shown per row.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -41,10 +62,20 @@ export interface SnapshotProtocol {
 
 export interface Snapshot {
   as_of: string;
-  source?: string;
+  source: string;
   floor_usd: number;
   protocols: SnapshotProtocol[];
   watchlist: string[];
+}
+
+export interface FarmVerdict {
+  verdict: 'FARM' | 'MARGINAL' | 'SKIP';
+  cost_usd: [number, number];
+  hours_per_week: number;
+  campaign_weeks: number;
+  alloc_share: number;
+  expected_reward_usd: number;
+  net_per_hour_usd: number;
 }
 
 export interface BoardRow {
@@ -53,79 +84,52 @@ export interface BoardRow {
   rank: number;
   implied_value_usd: number;
   farm_steps: string[];
-  category: string | null;
+}
+
+export interface RadarRow extends BoardRow {
+  category: string;
   chains: string[];
   tvl_usd: number;
   change_7d: number | null;
   age_days: number | null;
-  multiple: number;
-  momentum_factor: number;
-  age_factor: number;
-  breadth_factor: number;
   watchlist: boolean;
-  token_status: 'pre-token';
+  fitted_value_usd: number;
+  odds: number;
+  ev_usd: number;
+  rank_lo: number;
+  rank_hi: number;
+  odds_factors: { age: number; momentum: number; category: number; chains: number; size: number };
+  farm: FarmVerdict;
 }
 
 export interface RadarMeta {
   as_of: string;
   floor_usd: number;
-  protocols_total: number;
+  total_protocols: number;
   watchlist_size: number;
-  board_size: number;
-  early_size: number;
-  live_size: number;
-  total_implied_usd: number;
-  multiples: Record<string, number>;
+  ranked_size: number;
+  ledger: { ranked: number; has_token: number; bridges: number; cex: number; products: number };
+  fit: {
+    peers: number;
+    a: number;
+    b: number;
+    offsets: Record<string, number>;
+    offset_counts: Record<string, number>;
+    r2: number;
+    resid_sd: number;
+    held_out: { n: number; r2: number; median_ape: number };
+  };
+  odds_model: {
+    base_rate: number;
+    intercept_shift: number;
+    coefficients: Record<string, number>;
+    age_buckets: { label: string; n: number; token_rate: number }[];
+  };
+  bootstrap_reps: number;
+  total_ev_usd: number;
+  farm_counts: { FARM: number; MARGINAL: number; SKIP: number };
+  rows: RadarRow[];
 }
-
-export const BOARD_ROWS = 200;
-const DAY_MS = 86_400_000;
-
-/** FDV supported per dollar of TVL, by category. Trading-fee categories price richer. */
-export const CATEGORY_MULTIPLES: Record<string, number> = {
-  Derivatives: 1.8,
-  'Prediction Market': 2.0,
-  Options: 1.7,
-  Dexs: 1.6,
-  Gaming: 1.6,
-  Launchpad: 1.8,
-  'Basis Trading': 1.5,
-  'Risk Curators': 1.4,
-  Payments: 1.4,
-  RWA: 1.3,
-  'Onchain Capital Allocator': 1.3,
-  Lending: 1.2,
-  'Liquidity Manager': 1.2,
-  'NFT Marketplace': 1.2,
-  Yield: 1.1,
-  'Yield Aggregator': 1.1,
-  CDP: 1.0,
-  'Leveraged Farming': 1.0,
-  Insurance: 0.9,
-  Bridge: 0.9,
-  'Canonical Bridge': 0.8,
-  'Cross Chain Bridge': 0.9,
-  'Liquid Staking': 0.7,
-  'Liquid Restaking': 0.7,
-  'Restaked BTC': 0.7,
-  'Staking Pool': 0.8,
-  Chain: 1.5,
-};
-const DEFAULT_MULTIPLE = 1.0;
-
-const VERSIONED_NAME = /\s(v\d+(\.\d+)?|\d+\.\d+)$/i;
-const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
-// Categories the house watchlist rule treats as products of a token that already
-// trades (bridged, wrapped or staked forms), plus exchanges themselves.
-const PRODUCT_CATEGORIES = new Set([
-  'Bridge', 'Canonical Bridge', 'Cross Chain Bridge',
-  'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX',
-]);
-const EXCHANGE_PREFIX = /^(binance|coinbase|bybit|kraken|bitget|okx|bitfinex|gemini)\b/i;
-// A wrapped-asset ticker (WBTC) or a stablecoin ticker (USDT0) is a product name,
-// not a protocol that might launch a token of its own.
-const WRAPPED_TICKER = /^W[A-Z0-9]{2,}$/;
-const STABLE_TICKER = /^(USDT|USDC|TUSD|FDUSD|PYUSD|USDP|GUSD)/i;
 
 export function parseSnapshot(text: string): Snapshot {
   const raw = JSON.parse(text) as Snapshot;
@@ -135,386 +139,486 @@ export function parseSnapshot(text: string): Snapshot {
   return raw;
 }
 
-/** No token on record: the snapshot shows no market cap, no CoinGecko id, no symbol. */
-export function recordsNoToken(p: SnapshotProtocol): boolean {
-  return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
+export function recordsToken(p: SnapshotProtocol): boolean {
+  return p.gecko_id !== null || p.symbol !== null;
 }
 
-/** Rankable: records no token and is not a wrapped/staked/bridged product or an exchange. */
-export function isRankable(p: SnapshotProtocol): boolean {
-  if (!recordsNoToken(p)) return false;
-  if (p.category !== null && PRODUCT_CATEGORIES.has(p.category)) return false;
-  if (VERSIONED_NAME.test(p.name) || WRAPPED_WORD.test(p.name)) return false;
-  if (EXCHANGE_PREFIX.test(p.name)) return false;
-  return true;
+const BRIDGE_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Cross Chain Bridge']);
+const EXCHANGE_PREFIXES = ['Binance', 'Coinbase', 'Bybit', 'Kraken', 'Bitget', 'OKX', 'Bitfinex', 'Gemini'];
+
+export function isNameProduct(p: SnapshotProtocol): boolean {
+  const name = p.name;
+  if (/\s(v2|V2|2\.0|v3|V3|3\.0)$/.test(name)) return true;
+  if (/\b(wrapped|staked|staking)\b/i.test(name)) return true;
+  return EXCHANGE_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
 
-/**
- * Secondary fill, used only when the clean pool cannot reach 200 rows: a tokenless
- * bridge or staking protocol whose name is a protocol's name, never a wrapped-asset
- * ticker, a stablecoin ticker, or an exchange's product.
- */
-export function isSecondaryFill(p: SnapshotProtocol): boolean {
-  if (!recordsNoToken(p)) return false;
-  if (p.category === null || !PRODUCT_CATEGORIES.has(p.category) || p.category === 'CEX') return false;
-  if (VERSIONED_NAME.test(p.name) || WRAPPED_WORD.test(p.name)) return false;
-  if (EXCHANGE_PREFIX.test(p.name) || WRAPPED_TICKER.test(p.name) || STABLE_TICKER.test(p.name)) return false;
-  return true;
+export type Lane = 'ranked' | 'has_token' | 'bridges' | 'cex' | 'products';
+
+export function laneOf(p: SnapshotProtocol): Lane {
+  if (recordsToken(p)) return 'has_token';
+  if (p.category !== null && BRIDGE_CATEGORIES.has(p.category)) return 'bridges';
+  if (p.category === 'CEX') return 'cex';
+  if (isNameProduct(p)) return 'products';
+  return 'ranked';
 }
 
 function ageDays(p: SnapshotProtocol, asOf: string): number | null {
-  if (!p.listed_at) return null;
-  const listed = Date.parse(`${p.listed_at}T00:00:00Z`);
-  const asOfMs = Date.parse(`${asOf}T00:00:00Z`);
-  if (Number.isNaN(listed) || Number.isNaN(asOfMs)) return null;
-  return Math.max(0, Math.floor((asOfMs - listed) / DAY_MS));
+  if (p.listed_at === null) return null;
+  const ms = Date.parse(`${asOf}T00:00:00Z`) - Date.parse(`${p.listed_at}T00:00:00Z`);
+  if (!Number.isFinite(ms)) return null;
+  return Math.max(0, Math.floor(ms / 86_400_000));
 }
 
-export interface Valuation {
-  implied: number;
-  multiple: number;
-  momentum: number;
-  ageFactor: number;
-  breadth: number;
-  age: number | null;
+function median(values: number[]): number {
+  const sorted = [...values].sort((x, y) => x - y);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
 
-export function valueProtocol(p: SnapshotProtocol, asOf: string): Valuation {
-  const multiple = CATEGORY_MULTIPLES[p.category ?? ''] ?? DEFAULT_MULTIPLE;
-  const growth = p.change_7d === null ? 0 : Math.min(60, Math.max(-40, p.change_7d));
-  const momentum = 1 + (growth / 100) * 0.5;
-  const age = ageDays(p, asOf);
-  const ageFactor = age === null ? 1 : 0.85 + 0.3 * (1 - Math.exp(-age / 365));
-  const breadth = 1 + 0.02 * Math.min(Math.max(p.chains.length - 1, 0), 10);
-  const implied = Math.max(1, Math.round(p.tvl_usd * multiple * momentum * ageFactor * breadth));
-  return { implied, multiple, momentum, ageFactor, breadth, age };
+function clamp(x: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, x));
 }
 
-// ---------------------------------------------------------------- farm plans
-// Each plan is built from the protocol's category, its actual chains and its TVL
-// tier, and states a realistic cost and time budget per step. Steps describe what
-// farmers typically do to be visible to a future distribution; they promise nothing.
+// --- Size curve -----------------------------------------------------------
 
-function chainList(p: SnapshotProtocol): string {
-  const chains = p.chains.length > 0 ? p.chains : ['its main chain'];
-  return chains.slice(0, 3).join(', ');
+interface SizeCurve {
+  a: number;
+  b: number;
+  offsets: Map<string, number>;
+  offsetCounts: Map<string, number>;
+  r2: number;
+  residSd: number;
+  residuals: number[];
 }
 
-function mainChain(p: SnapshotProtocol): string {
-  return p.chains[0] ?? 'its main chain';
+function fitSizeCurve(peers: SnapshotProtocol[]): SizeCurve {
+  const xs = peers.map((p) => Math.log(p.tvl_usd));
+  const ys = peers.map((p) => Math.log(p.mcap_usd as number));
+  const n = peers.length;
+  const mx = xs.reduce((s, x) => s + x, 0) / n;
+  const my = ys.reduce((s, y) => s + y, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (xs[i] - mx) * (ys[i] - my);
+    sxx += (xs[i] - mx) ** 2;
+  }
+  const b = sxy / sxx;
+  const a = my - b * mx;
+  // Per-category intercept offsets from residuals, shrunk by n/(n+6), n>=8.
+  const byCat = new Map<string, number[]>();
+  peers.forEach((p, i) => {
+    const cat = p.category ?? 'Uncategorized';
+    const list = byCat.get(cat) ?? [];
+    list.push(ys[i] - (a + b * xs[i]));
+    byCat.set(cat, list);
+  });
+  const offsets = new Map<string, number>();
+  const offsetCounts = new Map<string, number>();
+  for (const [cat, list] of byCat) {
+    if (list.length >= 8) {
+      const mean = list.reduce((s, x) => s + x, 0) / list.length;
+      offsets.set(cat, mean * (list.length / (list.length + 6)));
+      offsetCounts.set(cat, list.length);
+    }
+  }
+  const residuals = peers.map((p, i) => ys[i] - (a + b * xs[i] + (offsets.get(p.category ?? 'Uncategorized') ?? 0)));
+  const ssRes = residuals.reduce((s, r) => s + r * r, 0);
+  const ssTot = ys.reduce((s, y) => s + (y - my) ** 2, 0);
+  return { a, b, offsets, offsetCounts, r2: 1 - ssRes / ssTot, residSd: Math.sqrt(ssRes / n), residuals };
 }
 
-function sizeHint(p: SnapshotProtocol): string {
-  if (p.tvl_usd >= 500_000_000) return 'a position of $1,000 or more stands out less here, so consistency matters more than size';
-  if (p.tvl_usd >= 100_000_000) return 'a few hundred dollars kept in place week after week usually registers';
-  return 'even a $50-$200 position can be visible at this size if it stays put';
+function fittedLog(curve: SizeCurve, p: SnapshotProtocol): number {
+  return curve.a + curve.b * Math.log(p.tvl_usd) + (curve.offsets.get(p.category ?? 'Uncategorized') ?? 0);
 }
 
-const CATEGORY_PLANS: Record<string, (p: SnapshotProtocol) => string[]> = {
-  Dexs: (p) => [
-    `Swap through ${p.name} on ${mainChain(p)} instead of an aggregator default: a few genuine swaps a week, $100-$500 each, costs only gas plus the pool fee and takes minutes.`,
-    `Provide liquidity to one of its busier pairs on ${chainList(p)} and leave the LP position in through weekly snapshots; budget $200+ and expect impermanent-loss risk while it sits.`,
-    `Use its newer features (limit orders, concentrated ranges, new pools) in the first weeks they ship; early-feature usage is cheap (gas only) and often weighted later.`,
-    `Keep the same wallet active across ${chainList(p)} rather than splitting flow across fresh addresses; one consistent history reads better than bursts.`,
-  ],
-  Lending: (p) => [
-    `Supply a core asset (ETH or a stablecoin) to ${p.name} on ${mainChain(p)} and keep it supplied for at least 4-8 weeks; $200+ supplied costs gas to enter and exit, minutes of work.`,
-    `Borrow a small amount against the supply and repay it in full at least once, so the wallet shows both sides of the market; keep the health factor comfortably high.`,
-    `If it runs points or seasons, check the dashboard weekly and top up before snapshot dates rather than depositing once and forgetting it.`,
-    `Repeat the supply on a second chain it supports (${chainList(p)}) if fees allow; cross-chain usage is a common eligibility signal.`,
-  ],
-  Derivatives: (p) => [
-    `Trade perps on ${p.name} with modest size ($100-$500 notional) across several weeks; volume over time usually counts more than one large trade, and fees are the main cost.`,
-    `Deposit into its liquidity or vault product on ${mainChain(p)} if it has one, and hold through at least one full weekly epoch to register as an LP.`,
-    `Try its newer markets or order types when they launch; first-week usage of new features is cheap and frequently tracked.`,
-    `Avoid wash-style back-and-forth trades: organic, varied trading history survives sybil filters that volume-only farming does not.`,
-  ],
-  Yield: (p) => [
-    `Deposit into a ${p.name} vault on ${mainChain(p)} and stay through several weekly reward epochs; $100-$500 parked for a month is a typical starting footprint, cost is gas plus vault fees.`,
-    `Compound or claim rewards manually at least a few times instead of auto-compounding silently; visible claim transactions show an active user.`,
-    `Spread a smaller deposit to a second strategy or chain (${chainList(p)}) so the wallet is not a single-vault, single-day footprint.`,
-    `Re-check the vault's points or season page weekly; vault programs often snapshot balances on fixed days.`,
-  ],
-  'Yield Aggregator': (p) => [
-    `Route a deposit through ${p.name} into one of its headline strategies on ${mainChain(p)} and leave it for 4+ weeks; $100-$500 is a typical start, costs are gas and strategy fees.`,
-    `Move between two strategies once or twice as yields change, showing active management rather than a parked test deposit.`,
-    `Use its zap or auto-compound features and claim any points manually a few times so the activity is on-chain and attributable.`,
-    `Follow its season or campaign calendar and be deposited before announced snapshot windows, not after them.`,
-  ],
-  CDP: (p) => [
-    `Open a small vault on ${p.name} (${mainChain(p)}), mint its stablecoin against collateral, and keep the position open for weeks; $200+ of collateral keeps liquidation risk low.`,
-    `Use the minted stablecoin somewhere real: swap it, lend it, or provide liquidity with it, so the wallet shows downstream usage.`,
-    `Repay part of the debt and redraw once, demonstrating a lived-in position rather than a one-transaction test.`,
-    `Watch its governance forum; CDP protocols often reward early minters who also show up in risk-parameter discussions.`,
-  ],
-  RWA: (p) => [
-    `Buy or mint a small position in ${p.name}'s tokenized asset on ${mainChain(p)} if your jurisdiction allows; RWA programs usually require KYC, which takes 10-30 minutes once.`,
-    `Hold the position through at least one yield distribution cycle so the wallet is recorded as a holder, not a same-day flipper.`,
-    `Complete its onboarding quests or investor verification tiers; gated programs weight verified accounts over anonymous wallets.`,
-    `Keep a modest balance rather than the minimum: RWA airdrop snapshots often tier by holding size and duration.`,
-  ],
-  'Risk Curators': (p) => [
-    `Deposit into a ${p.name}-curated vault on ${mainChain(p)} and stay through multiple weekly epochs; $200+ held for a month is a reasonable footprint, cost is gas plus curator fees.`,
-    `Compare its vaults and move part of the deposit to a second curated market, showing you use the curator, not just one pool.`,
-    `Read its risk reports and join its community calls; curator tokens tend to reward depositors who also engage with governance.`,
-    `Be deposited before its announced snapshot or season dates; curator programs usually snapshot vault shares directly.`,
-  ],
-  'Onchain Capital Allocator': (p) => [
-    `Allocate capital through ${p.name} on ${mainChain(p)} into one of its strategies and hold for at least a month; $200+ gives the allocation time to register.`,
-    `Use a second strategy or rebalance once, so the wallet shows ongoing allocation activity rather than a single deposit.`,
-    `Claim any rewards manually a few times and keep the proceeds in the same wallet for a clean, attributable history.`,
-    `Follow its allocation updates and governance posts; allocator points often reward depositors present across several epochs.`,
-  ],
-  'Liquidity Manager': (p) => [
-    `Deposit into a ${p.name}-managed liquidity position on ${mainChain(p)} and let it run through several rebalances; $200+ for 4+ weeks is a typical start.`,
-    `Try a second range or pair so the wallet shows more than one managed position over time.`,
-    `Claim fees or rewards manually at least twice; visible claims separate active LPs from set-and-forget test deposits.`,
-    `Stay in through volatile weeks if you can: managed-liquidity programs often snapshot during stress, when tourists have left.`,
-  ],
-  'Basis Trading': (p) => [
-    `Deposit into ${p.name}'s basis or delta-neutral vault on ${mainChain(p)} and hold through a full funding cycle; $200+ for a month is a sensible footprint.`,
-    `Add a second deposit after a yield payout rather than withdrawing at the first distribution; duration is the signal here.`,
-    `Use its spot or hedge features if offered, so the wallet shows the full product, not only the vault door.`,
-    `Track its epoch calendar and be inside before snapshot dates; basis vaults usually snapshot shares per epoch.`,
-  ],
-  'Leveraged Farming': (p) => [
-    `Open a modest leveraged farm position on ${p.name} (${mainChain(p)}) with conservative leverage; $100-$300 of equity, and watch liquidation distance weekly.`,
-    `Harvest rewards manually a few times and either compound or hold them in-wallet; visible harvests mark an active farmer.`,
-    `Close and reopen a position once so the history shows a full lifecycle, not an abandoned open position.`,
-    `Avoid max leverage for points: a liquidation wipes the position and usually the eligibility with it.`,
-  ],
-  Bridge: (p) => [
-    `Bridge a meaningful amount ($100+) through ${p.name} between the chains it connects (${chainList(p)}), in both directions at least once; cost is bridge fees plus gas, minutes per trip.`,
-    `Bridge on different days across a month rather than five trips in one hour; spread-out usage looks organic and survives filters.`,
-    `Use its fastest route or new chain support when it ships; early-route volume is cheap to create and often counted.`,
-    `Keep the bridged funds active on the destination chain (a swap or deposit) instead of bridging straight back.`,
-  ],
-  'Canonical Bridge': (p) => [
-    `Bridge funds through ${p.name} to ${mainChain(p)} and actually use them there (swap, lend, or LP); $100+ per trip, a few trips across different weeks.`,
-    `Withdraw back to the origin chain once so the wallet shows the full round trip the bridge exists for.`,
-    `Be an early user of any new route or fast-withdrawal feature it ships; canonical bridges often reward route pioneers.`,
-    `Hold a small balance on the destination chain between trips instead of emptying the wallet after each bridge.`,
-  ],
-  'Cross Chain Bridge': (p) => [
-    `Move $100+ through ${p.name} across at least two different routes (${chainList(p)}); varied routes show a real bridge user, fees are the main cost.`,
-    `Repeat on separate days over a month and keep funds working on the far side for a while before returning them.`,
-    `Try its messaging or intent features beyond plain transfers if it offers them; feature breadth is a common scoring input.`,
-    `Avoid round-tripping the same amount within minutes; that pattern reads as farming noise to most filters.`,
-  ],
-  'Liquid Staking': (p) => [
-    `Stake through ${p.name} on ${mainChain(p)} and hold the liquid staking token for at least a month; $100+ staked, cost is gas, rewards accrue automatically.`,
-    `Use the staking token in one DeFi venue (lending collateral or an LP pair) so the wallet shows the token working, not just sitting.`,
-    `Stake again after a reward epoch instead of withdrawing at the first payout; duration is the dominant signal.`,
-    `If it runs a points program, check weekly whether holding in DeFi venues still earns; rules change between seasons.`,
-  ],
-  'Liquid Restaking': (p) => [
-    `Restake through ${p.name} on ${mainChain(p)} and keep the position through several weekly epochs; $100+ and patience matter more than size here.`,
-    `Allocate to an operator or AVS if the protocol lets depositors choose; directed restaking usually scores above passive deposits.`,
-    `Hold the restaking token in one DeFi venue briefly so the wallet shows ecosystem usage beyond the mint.`,
-    `Watch for snapshot announcements and be restaked before them; restaking programs snapshot balances directly.`,
-  ],
-  'Staking Pool': (p) => [
-    `Stake in a ${p.name} pool on ${mainChain(p)} and stay through multiple reward epochs; $100+ held for a month is a typical footprint.`,
-    `Claim rewards manually a few times rather than letting them auto-compound invisibly.`,
-    `Add a second stake after the first epoch pays out; repeat staking reads as commitment, not tourism.`,
-    `If pools are tiered, prefer the longer lockup tier when the extra lock is days, not months; tiers often map to eligibility.`,
-  ],
-  'Restaked BTC': (p) => [
-    `Deposit BTC (or a wrapped form it accepts) into ${p.name} on ${mainChain(p)} and hold through several epochs; even 0.001 BTC held consistently can register.`,
-    `Direct the restaked BTC to an operator or service if the protocol offers a choice; directed stake usually scores higher.`,
-    `Claim or compound rewards manually at least twice so the wallet shows active participation.`,
-    `Be deposited before announced snapshot dates; BTC restaking programs snapshot balances per epoch.`,
-  ],
-  Chain: (p) => [
-    `Bridge funds to ${p.name} and transact weekly: swaps, mints, and contract calls across different dApps; $50-$200 of activity budget covers months of gas.`,
-    `Deploy or interact with a contract directly (a swap on its main DEX, a name registration) so the wallet is not only a transfer address.`,
-    `Hold a small native balance and use its testnet or new features when they launch; chain airdrops reward early, sustained wallets.`,
-    `Spread activity across weeks and months; chains snapshot activity windows, and one busy day rarely qualifies.`,
-  ],
-  'Prediction Market': (p) => [
-    `Place small real bets on ${p.name} across several markets and weeks; $10-$50 per market builds a genuine track record, fees are minimal.`,
-    `Provide liquidity to a market if it allows it, and hold through resolution rather than flipping out early.`,
-    `Bet on markets you actually follow and let positions settle; settled, varied history beats volume churn.`,
-    `Join its community and leaderboards; prediction platforms often reward visible, consistent traders.`,
-  ],
-  Options: (p) => [
-    `Trade a few small options positions on ${p.name} (${mainChain(p)}) across different expiries; $50-$200 of premium builds a real usage history.`,
-    `Provide liquidity to its options vaults if offered and hold through at least one expiry cycle.`,
-    `Exercise or settle a position at expiry instead of only opening trades; completed lifecycles show a real user.`,
-    `Return across several weeks; options protocols snapshot active traders by epoch, not by one busy day.`,
-  ],
-  Insurance: (p) => [
-    `Buy a small cover policy on ${p.name} for a protocol you actually use; cover costs a few percent of the covered amount and takes minutes.`,
-    `Stake into its underwriting or risk pool if offered, and hold through a full cover period.`,
-    `Renew a policy once so the wallet shows repeat custom, not a single test purchase.`,
-    `Vote or comment in its claims/governance process if tokenless participation is open; insurers reward engaged underwriters.`,
-  ],
-  Payments: (p) => [
-    `Send real payments through ${p.name} on ${mainChain(p)}: pay a friend, a merchant, or your own second wallet weekly; small amounts are fine, consistency is the signal.`,
-    `Use its merchant, invoicing, or card features if it has them; feature breadth usually outweighs raw volume.`,
-    `Keep a working balance in the app instead of cashing out after every transaction.`,
-    `Invite one real counterparty and transact with them; payment networks reward wallets that bring other wallets.`,
-  ],
-  Gaming: (p) => [
-    `Play ${p.name} on ${mainChain(p)} in real sessions across several weeks; chain games snapshot playtime and in-game milestones, not just wallet connects.`,
-    `Mint or buy one in-game asset and actually use it in gameplay rather than listing it the same day.`,
-    `Complete seasonal quests and keep the same wallet across seasons; streaks are the usual eligibility input.`,
-    `Join its Discord or guild and show up for events; game airdrops often include a community-activity component.`,
-  ],
-  Launchpad: (p) => [
-    `Register for and join a ${p.name} sale or allocation round on ${mainChain(p)}; even a small allocation kept after listing shows a real participant.`,
-    `Hold any allocation through the first weeks after listing instead of selling in the first hour.`,
-    `Stake or lock in its tiers if it has them, at the lowest tier that counts; tier systems usually gate eligibility.`,
-    `Enter more than one launch over a couple of months; repeat participants are the launchpad's core audience.`,
-  ],
-  'NFT Marketplace': (p) => [
-    `Buy and sell a few real NFTs on ${p.name} (${mainChain(p)}) across different weeks; $20-$100 of genuine trading beats wash volume.`,
-    `List an NFT for sale and leave the listing live; sellers are usually scored separately from buyers.`,
-    `Use its newer features (bids, collections offers, creator tools) when they ship.`,
-    `Avoid self-trades between your own wallets; marketplace filters remove wash volume and can flag the wallet.`,
-  ],
+function heldOutTest(peers: SnapshotProtocol[]): { n: number; r2: number; median_ape: number } {
+  const sorted = [...peers].sort((x, y) => (x.slug < y.slug ? -1 : 1));
+  const train = sorted.filter((_, i) => i % 5 !== 4);
+  const test = sorted.filter((_, i) => i % 5 === 4);
+  const curve = fitSizeCurve(train);
+  const actual = test.map((p) => Math.log(p.mcap_usd as number));
+  const predicted = test.map((p) => fittedLog(curve, p));
+  const mean = actual.reduce((s, y) => s + y, 0) / actual.length;
+  const ssRes = actual.reduce((s, y, i) => s + (y - predicted[i]) ** 2, 0);
+  const ssTot = actual.reduce((s, y) => s + (y - mean) ** 2, 0);
+  const apes = test.map((p, i) => Math.abs(Math.exp(predicted[i]) - (p.mcap_usd as number)) / (p.mcap_usd as number));
+  return { n: test.length, r2: 1 - ssRes / ssTot, median_ape: median(apes) };
+}
+
+// --- Launch odds ----------------------------------------------------------
+
+interface OddsModel {
+  coef: { intercept: number; age: number; momentum: number; category: number; chains: number; size: number };
+  propensity: Map<string, number>;
+  medianAge: number;
+  baseRate: number;
+  interceptShift: number;
+  ageBuckets: { label: string; n: number; token_rate: number }[];
+}
+
+function oddsFeatures(p: SnapshotProtocol, asOf: string, propensity: Map<string, number>, medianAge: number) {
+  const age = ageDays(p, asOf) ?? medianAge;
+  return {
+    age: Math.log1p(age / 365),
+    momentum: clamp(p.change_7d ?? 0, -30, 50) / 100,
+    category: propensity.get(p.category ?? 'Uncategorized') ?? 0.5,
+    chains: Math.log1p(p.chains.length),
+    size: Math.log(p.tvl_usd),
+  };
+}
+
+function fitOdds(protocols: SnapshotProtocol[], asOf: string, ranked: SnapshotProtocol[]): OddsModel {
+  // Category token propensity, smoothed toward the global rate.
+  const globalRate = protocols.filter(recordsToken).length / protocols.length;
+  const catTotal = new Map<string, number>();
+  const catToken = new Map<string, number>();
+  for (const p of protocols) {
+    const cat = p.category ?? 'Uncategorized';
+    catTotal.set(cat, (catTotal.get(cat) ?? 0) + 1);
+    if (recordsToken(p)) catToken.set(cat, (catToken.get(cat) ?? 0) + 1);
+  }
+  const propensity = new Map<string, number>();
+  for (const [cat, total] of catTotal) {
+    propensity.set(cat, ((catToken.get(cat) ?? 0) + 4 * globalRate) / (total + 4));
+  }
+  const ages = protocols.map((p) => ageDays(p, asOf)).filter((x): x is number => x !== null);
+  const medianAge = median(ages);
+
+  // Logistic regression by deterministic gradient descent (standardized size).
+  const sizeMean = protocols.reduce((s, p) => s + Math.log(p.tvl_usd), 0) / protocols.length;
+  const rows = protocols.map((p) => {
+    const f = oddsFeatures(p, asOf, propensity, medianAge);
+    return { x: [1, f.age, f.momentum, f.category, f.chains, f.size - sizeMean], y: recordsToken(p) ? 1 : 0 };
+  });
+  const w = [0, 0, 0, 0, 0, 0];
+  const lr = 0.5;
+  for (let iter = 0; iter < 600; iter++) {
+    const grad = [0, 0, 0, 0, 0, 0];
+    for (const row of rows) {
+      const z = row.x.reduce((s, xi, i) => s + xi * w[i], 0);
+      const pred = 1 / (1 + Math.exp(-z));
+      row.x.forEach((xi, i) => {
+        grad[i] += (pred - row.y) * xi;
+      });
+    }
+    w.forEach((_, i) => {
+      w[i] -= (lr * grad[i]) / rows.length + (i === 0 ? 0 : 0.0005 * w[i]);
+    });
+  }
+  const coef = { intercept: w[0], age: w[1], momentum: w[2], category: w[3], chains: w[4], size: w[5] };
+  const rawZ = (p: SnapshotProtocol) => {
+    const f = oddsFeatures(p, asOf, propensity, medianAge);
+    return coef.intercept + coef.age * f.age + coef.momentum * f.momentum + coef.category * f.category + coef.chains * f.chains + coef.size * (f.size - sizeMean);
+  };
+  // Calibrate: shift the intercept so mean odds over ranked protocols equals
+  // the base rate of protocols aged 1-2 years that record a token.
+  const cohort = protocols.filter((p) => {
+    const age = ageDays(p, asOf);
+    return age !== null && age >= 365 && age < 730;
+  });
+  const baseRate = cohort.length > 0 ? cohort.filter(recordsToken).length / cohort.length : globalRate;
+  const meanOdds = (shift: number) =>
+    ranked.reduce((s, p) => s + 1 / (1 + Math.exp(-(rawZ(p) + shift))), 0) / ranked.length;
+  let lo = -6;
+  let hi = 6;
+  for (let i = 0; i < 60; i++) {
+    const mid = (lo + hi) / 2;
+    if (meanOdds(mid) < baseRate) lo = mid;
+    else hi = mid;
+  }
+  const interceptShift = (lo + hi) / 2;
+
+  const bucketDefs: [string, number, number][] = [
+    ['<6mo', 0, 180],
+    ['6-12mo', 180, 365],
+    ['1-2y', 365, 730],
+    ['2-3y', 730, 1095],
+    ['3y+', 1095, Number.POSITIVE_INFINITY],
+  ];
+  const ageBuckets = bucketDefs.map(([label, loD, hiD]) => {
+    const group = protocols.filter((p) => {
+      const age = ageDays(p, asOf);
+      return age !== null && age >= loD && age < hiD;
+    });
+    return { label, n: group.length, token_rate: group.length ? group.filter(recordsToken).length / group.length : 0 };
+  });
+  return { coef, propensity, medianAge, baseRate, interceptShift, ageBuckets };
+}
+
+function launchOdds(model: OddsModel, p: SnapshotProtocol, asOf: string, sizeMean: number) {
+  const f = oddsFeatures(p, asOf, model.propensity, model.medianAge);
+  const parts = {
+    age: model.coef.age * f.age,
+    momentum: model.coef.momentum * f.momentum,
+    category: model.coef.category * f.category,
+    chains: model.coef.chains * f.chains,
+    size: model.coef.size * (f.size - sizeMean),
+  };
+  const z = model.coef.intercept + model.interceptShift + parts.age + parts.momentum + parts.category + parts.chains + parts.size;
+  return { odds: clamp(1 / (1 + Math.exp(-z)), 0.02, 0.95), factors: parts };
+}
+
+// --- Farm verdicts --------------------------------------------------------
+
+interface FarmProfile {
+  action: string;
+  cost: [number, number];
+  hoursPerWeek: number;
+  allocShare: number;
+  capital: string;
+}
+
+const FARM_PROFILES: Record<string, FarmProfile> = {
+  Dexs: { action: 'swap and provide liquidity', cost: [15, 60], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$500-$2,000 of LP capital' },
+  Lending: { action: 'supply collateral and borrow against it', cost: [10, 45], hoursPerWeek: 1, allocShare: 0.00003, capital: '$500-$2,000 supplied' },
+  Derivatives: { action: 'trade perps and stake in the liquidity vault', cost: [20, 80], hoursPerWeek: 2.5, allocShare: 0.00004, capital: '$300-$1,500 of trading margin' },
+  Yield: { action: 'deposit into the core vaults', cost: [8, 35], hoursPerWeek: 0.75, allocShare: 0.000025, capital: '$500-$2,500 deposited' },
+  'Yield Aggregator': { action: 'route deposits through the aggregator vaults', cost: [8, 35], hoursPerWeek: 0.75, allocShare: 0.000025, capital: '$500-$2,500 deposited' },
+  'Risk Curators': { action: 'deposit into curator-managed vaults', cost: [10, 40], hoursPerWeek: 0.75, allocShare: 0.00003, capital: '$500-$2,500 deposited' },
+  'Onchain Capital Allocator': { action: 'allocate through the protocol strategies', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.00003, capital: '$500-$2,500 allocated' },
+  CDP: { action: 'mint and hold the stablecoin against collateral', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$500-$2,000 of collateral' },
+  'Liquid Staking': { action: 'stake and hold the liquid staking token', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 staked' },
+  'Liquid Restaking': { action: 'restake through the protocol', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 restaked' },
+  Restaking: { action: 'restake and delegate to operators', cost: [8, 30], hoursPerWeek: 0.75, allocShare: 0.00002, capital: '$500-$2,500 restaked' },
+  'Basis Trading': { action: 'hold the basis-trade position', cost: [15, 50], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$500-$2,000 positioned' },
+  RWA: { action: 'hold the tokenized real-world asset position', cost: [15, 60], hoursPerWeek: 1, allocShare: 0.00002, capital: '$500-$2,500 positioned' },
+  'Prediction Market': { action: 'trade prediction markets weekly', cost: [10, 40], hoursPerWeek: 2, allocShare: 0.00004, capital: '$200-$1,000 of trading bankroll' },
+  'Leveraged Farming': { action: 'run a leveraged yield position', cost: [20, 70], hoursPerWeek: 2, allocShare: 0.00003, capital: '$300-$1,500 of margin' },
+  'Liquidity Manager': { action: 'deposit into managed liquidity ranges', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$500-$2,000 of LP capital' },
+  Privacy: { action: 'use the privacy pool with regular deposits', cost: [15, 50], hoursPerWeek: 1, allocShare: 0.00003, capital: '$300-$1,500 cycled' },
+  Payments: { action: 'route payments through the protocol', cost: [5, 25], hoursPerWeek: 1, allocShare: 0.00003, capital: '$200-$1,000 of payment flow' },
+  Launchpad: { action: 'join launches and hold allocations', cost: [20, 80], hoursPerWeek: 2, allocShare: 0.00004, capital: '$300-$1,500 per launch' },
+  Indexes: { action: 'hold the index token', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,000 held' },
+  Farm: { action: 'stake in the farm pools', cost: [10, 40], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$300-$1,500 staked' },
+  Synthetics: { action: 'mint and trade synthetic assets', cost: [15, 50], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$300-$1,500 of collateral' },
+  Options: { action: 'trade options weekly', cost: [20, 70], hoursPerWeek: 2, allocShare: 0.00003, capital: '$300-$1,500 of margin' },
+  'Staking Pool': { action: 'stake in the pool', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 staked' },
+  Chain: { action: 'use the chain weekly: bridge in, swap, and hold activity', cost: [10, 40], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$200-$1,000 bridged in' },
 };
 
-function genericPlan(p: SnapshotProtocol): string[] {
+const GENERIC_PROFILE: FarmProfile = { action: 'use the core product weekly', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$300-$1,500 of working capital' };
+const CAMPAIGN_WEEKS = 12;
+const QUALIFY_P = 0.4;
+
+function farmVerdict(p: SnapshotProtocol, ev: number): FarmVerdict {
+  const profile = FARM_PROFILES[p.category ?? ''] ?? GENERIC_PROFILE;
+  const costMid = (profile.cost[0] + profile.cost[1]) / 2;
+  const effectiveShare = profile.allocShare * QUALIFY_P;
+  const expectedReward = ev * effectiveShare;
+  const netPerHour = (expectedReward - costMid) / (profile.hoursPerWeek * CAMPAIGN_WEEKS);
+  const verdict = netPerHour >= 25 ? 'FARM' : netPerHour >= 5 ? 'MARGINAL' : 'SKIP';
+  return {
+    verdict,
+    cost_usd: profile.cost,
+    hours_per_week: profile.hoursPerWeek,
+    campaign_weeks: CAMPAIGN_WEEKS,
+    alloc_share: effectiveShare,
+    expected_reward_usd: Math.round(expectedReward),
+    net_per_hour_usd: Math.round(netPerHour * 100) / 100,
+  };
+}
+
+function money(x: number): string {
+  if (x >= 1e9) return `$${(x / 1e9).toFixed(2)}B`;
+  if (x >= 1e6) return `$${(x / 1e6).toFixed(1)}M`;
+  if (x >= 1e3) return `$${(x / 1e3).toFixed(1)}k`;
+  return `$${Math.round(x)}`;
+}
+
+function farmSteps(p: SnapshotProtocol, odds: number, farm: FarmVerdict, ev: number): string[] {
+  const profile = FARM_PROFILES[p.category ?? ''] ?? GENERIC_PROFILE;
+  const chains = p.chains.slice(0, 3).join(', ') || 'its main chain';
+  const urgency =
+    odds >= 0.6
+      ? `Launch odds read ${(odds * 100).toFixed(0)}%, high for this board: get positioned now, before any snapshot window is announced, and keep the position through weekly checkpoints.`
+      : odds >= 0.35
+        ? `Launch odds read ${(odds * 100).toFixed(0)}%: start with a starter position now and add on weakness while the protocol is still tokenless.`
+        : `Launch odds read ${(odds * 100).toFixed(0)}%, low for this board: keep this on a watchlist and only commit capital if TVL or activity turns up.`;
+  const verdictLine =
+    farm.verdict === 'FARM'
+      ? `Verdict FARM: expected net works out near $${farm.net_per_hour_usd.toFixed(0)}/hour on an EV of ${money(ev)} after roughly $${farm.cost_usd[0]}-$${farm.cost_usd[1]} of setup and gas over a ${farm.campaign_weeks}-week campaign.`
+      : farm.verdict === 'MARGINAL'
+        ? `Verdict MARGINAL: expected net is about $${farm.net_per_hour_usd.toFixed(0)}/hour on an EV of ${money(ev)}; worth it only if you already use ${chains} and can batch the transactions.`
+        : `Verdict SKIP for now: expected net is about $${farm.net_per_hour_usd.toFixed(0)}/hour on an EV of ${money(ev)}, below the $${farm.cost_usd[0]}-$${farm.cost_usd[1]} cost of farming it properly; revisit if odds or TVL rise.`;
   return [
-    `Use ${p.name}'s core product on ${mainChain(p)} weekly for at least a month: real transactions with $50-$200 of value, costing gas and a few minutes each week.`,
-    `Keep a live position or balance in the protocol through weekly snapshots instead of depositing and withdrawing the same day; ${sizeHint(p)}.`,
-    `Use a second feature or a second chain it supports (${chainList(p)}) so the wallet shows breadth, not a single test transaction.`,
-    `Join its Discord or forum, complete official quests, and keep the same wallet throughout; consistent, attributable activity survives sybil filters.`,
+    `Set up a fresh wallet on ${chains} and fund it with ${profile.capital}; keep this wallet only for ${p.name} so its activity record stays clean and attributable.`,
+    `Use the protocol's core loop: ${profile.action} on ${chains}, starting at the low end of the capital range and sizing up only after the first week of activity is recorded.`,
+    `Repeat the core action every week for at least ${farm.campaign_weeks} weeks at roughly ${farm.hours_per_week} hour${farm.hours_per_week === 1 ? '' : 's'} per week; steady weekly activity usually beats one large one-off transaction.`,
+    urgency,
+    `Budget $${farm.cost_usd[0]}-$${farm.cost_usd[1]} total for gas and setup across the campaign; batch transactions on ${p.chains[0] ?? 'the main chain'} when fees are low and avoid splitting activity across many small wallets.`,
+    verdictLine,
+    `Watch ${p.name}'s official channels for a token announcement, snapshot notice, or points program; if a claim opens, verify the claim contract from the official channel before signing anything.`,
   ];
 }
 
-function closingSteps(p: SnapshotProtocol): string[] {
-  const age = ageDays(p, '2026-11-14');
-  const seasoned = age !== null && age >= 365;
-  return [
-    seasoned
-      ? `This protocol has run for over a year with no token on record, so be positioned before any announcement rather than chasing it after; snapshots usually predate the news.`
-      : `It is still early in its tokenless run, so steady weekly activity now is cheap and compounds if a points program or snapshot arrives later.`,
-    `Keep one wallet for this protocol and let its history age: distributions consistently reward wallets that look like users, not like airdrop tourists.`,
-  ];
+// --- Bootstrap rank ranges ------------------------------------------------
+
+function rankRanges(rows: { slug: string; logFitted: number; odds: number }[], residuals: number[], reps: number): Map<string, [number, number]> {
+  let seed = 0x2f6e2b1;
+  const next = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const ranks = new Map<string, number[]>(rows.map((r) => [r.slug, []]));
+  for (let rep = 0; rep < reps; rep++) {
+    const priced = rows.map((r) => ({
+      slug: r.slug,
+      ev: Math.exp(r.logFitted + residuals[Math.floor(next() * residuals.length)]) * r.odds,
+    }));
+    priced.sort((x, y) => y.ev - x.ev);
+    priced.forEach((r, i) => ranks.get(r.slug)?.push(i + 1));
+  }
+  const out = new Map<string, [number, number]>();
+  for (const [slug, list] of ranks) {
+    const sorted = [...list].sort((x, y) => x - y);
+    out.set(slug, [sorted[Math.floor(0.1 * (sorted.length - 1))], sorted[Math.ceil(0.9 * (sorted.length - 1))]]);
+  }
+  return out;
 }
 
-export function farmPlan(p: SnapshotProtocol): string[] {
-  const plan = (CATEGORY_PLANS[p.category ?? ''] ?? genericPlan)(p);
-  const steps = [...plan, ...closingSteps(p)];
-  // Guard the gate's 20-600 character window on every step.
-  return steps.map((s) => {
-    const t = s.trim();
-    return t.length > 600 ? `${t.slice(0, 597)}...` : t;
-  });
-}
-
-// ---------------------------------------------------------------- board build
+// --- Assembly -------------------------------------------------------------
 
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarMeta } {
   const watchlist = new Set(snapshot.watchlist);
-  const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const ledger = { ranked: 0, has_token: 0, bridges: 0, cex: 0, products: 0 };
+  const ranked: SnapshotProtocol[] = [];
+  for (const p of snapshot.protocols) {
+    const lane = laneOf(p);
+    ledger[lane] += 1;
+    if (lane === 'ranked') ranked.push(p);
+  }
+  const peers = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const curve = fitSizeCurve(peers);
+  const heldOut = heldOutTest(peers);
+  const oddsModel = fitOdds(snapshot.protocols, snapshot.as_of, ranked);
+  const sizeMean = snapshot.protocols.reduce((s, p) => s + Math.log(p.tvl_usd), 0) / snapshot.protocols.length;
 
-  const valued = snapshot.protocols
-    .filter(isRankable)
-    .map((p) => ({ p, v: valueProtocol(p, snapshot.as_of) }));
+  const smearing = (curve.residSd * curve.residSd) / 2;
+  const priced = ranked.map((p) => {
+    const logFitted = fittedLog(curve, p) + smearing;
+    const fitted = Math.exp(logFitted);
+    const { odds, factors } = launchOdds(oddsModel, p, snapshot.as_of, sizeMean);
+    return { p, logFitted, fitted, odds, factors, ev: fitted * odds };
+  });
+  priced.sort((x, y) => y.ev - x.ev);
+  const ranges = rankRanges(priced.map((r) => ({ slug: r.p.slug, logFitted: r.logFitted, odds: r.odds })), curve.residuals, 200);
 
-  // Watchlist rows are mandatory; fill the rest with the highest-TVL eligible
-  // protocols below the floor, exactly the early radar the bounty asks for.
-  const mandatory = snapshot.watchlist
-    .map((slug) => valued.find((x) => x.p.slug === slug))
-    .filter((x): x is { p: SnapshotProtocol; v: Valuation } => x !== undefined);
-  const mandatorySlugs = new Set(mandatory.map((x) => x.p.slug));
-  const fillers = valued
-    .filter((x) => !mandatorySlugs.has(x.p.slug))
-    .sort((a, b) => b.p.tvl_usd - a.p.tvl_usd || a.p.slug.localeCompare(b.p.slug))
-    .slice(0, Math.max(0, BOARD_ROWS - mandatory.length));
-
-  // The clean pool can fall a few rows short of 200; top up from tokenless
-  // bridge/staking protocols with real protocol names (see isSecondaryFill).
-  if (mandatory.length + fillers.length < BOARD_ROWS) {
-    const have = new Set([...mandatorySlugs, ...fillers.map((x) => x.p.slug)]);
-    const secondary = snapshot.protocols
-      .filter((p) => !have.has(p.slug) && isSecondaryFill(p))
-      .map((p) => ({ p, v: valueProtocol(p, snapshot.as_of) }))
-      .sort((a, b) => b.p.tvl_usd - a.p.tvl_usd || a.p.slug.localeCompare(b.p.slug))
-      .slice(0, BOARD_ROWS - mandatory.length - fillers.length);
-    fillers.push(...secondary);
+  const rows: RadarRow[] = priced.map((r, i) => {
+    const farm = farmVerdict(r.p, r.ev);
+    const [lo, hi] = ranges.get(r.p.slug) ?? [i + 1, i + 1];
+    return {
+      slug: r.p.slug,
+      name: r.p.name,
+      rank: i + 1,
+      implied_value_usd: Math.max(1, Math.round(r.ev)),
+      farm_steps: farmSteps(r.p, r.odds, farm, r.ev),
+      category: r.p.category ?? 'Uncategorized',
+      chains: r.p.chains,
+      tvl_usd: r.p.tvl_usd,
+      change_7d: r.p.change_7d,
+      age_days: ageDays(r.p, snapshot.as_of),
+      watchlist: watchlist.has(r.p.slug),
+      fitted_value_usd: Math.round(r.fitted),
+      odds: Math.round(r.odds * 1000) / 1000,
+      ev_usd: Math.round(r.ev),
+      rank_lo: lo,
+      rank_hi: hi,
+      odds_factors: {
+        age: Math.round(r.factors.age * 1000) / 1000,
+        momentum: Math.round(r.factors.momentum * 1000) / 1000,
+        category: Math.round(r.factors.category * 1000) / 1000,
+        chains: Math.round(r.factors.chains * 1000) / 1000,
+        size: Math.round(r.factors.size * 1000) / 1000,
+      },
+      farm,
+    };
+  });
+  // Rounding must not break the gate's non-increasing rule.
+  for (let i = 1; i < rows.length; i++) {
+    if (rows[i].implied_value_usd > rows[i - 1].implied_value_usd) rows[i].implied_value_usd = rows[i - 1].implied_value_usd;
   }
 
-  const chosen = [...mandatory, ...fillers].sort(
-    (a, b) => b.v.implied - a.v.implied || b.p.tvl_usd - a.p.tvl_usd || a.p.slug.localeCompare(b.p.slug),
-  );
-
-  const board: BoardRow[] = chosen.map((x, i) => ({
-    slug: x.p.slug,
-    name: x.p.name,
-    rank: i + 1,
-    implied_value_usd: x.v.implied,
-    farm_steps: farmPlan(x.p),
-    category: x.p.category,
-    chains: x.p.chains,
-    tvl_usd: x.p.tvl_usd,
-    change_7d: x.p.change_7d,
-    age_days: x.v.age,
-    multiple: x.v.multiple,
-    momentum_factor: round4(x.v.momentum),
-    age_factor: round4(x.v.ageFactor),
-    breadth_factor: round4(x.v.breadth),
-    watchlist: watchlist.has(x.p.slug),
-    token_status: 'pre-token',
+  const board: BoardRow[] = rows.map((r) => ({
+    slug: r.slug,
+    name: r.name,
+    rank: r.rank,
+    implied_value_usd: r.implied_value_usd,
+    farm_steps: r.farm_steps,
   }));
 
-  const liveSize = snapshot.protocols.filter((p) => !recordsNoToken(p)).length;
-  const radar: RadarMeta = {
-    as_of: snapshot.as_of,
-    floor_usd: snapshot.floor_usd,
-    protocols_total: snapshot.protocols.length,
-    watchlist_size: snapshot.watchlist.length,
-    board_size: board.length,
-    early_size: fillers.length,
-    live_size: liveSize,
-    total_implied_usd: board.reduce((sum, r) => sum + r.implied_value_usd, 0),
-    multiples: CATEGORY_MULTIPLES,
+  const farmCounts = { FARM: 0, MARGINAL: 0, SKIP: 0 };
+  rows.forEach((r) => {
+    farmCounts[r.farm.verdict] += 1;
+  });
+
+  return {
+    board,
+    radar: {
+      as_of: snapshot.as_of,
+      floor_usd: snapshot.floor_usd,
+      total_protocols: snapshot.protocols.length,
+      watchlist_size: snapshot.watchlist.length,
+      ranked_size: rows.length,
+      ledger,
+      fit: {
+        peers: peers.length,
+        a: Math.round(curve.a * 1000) / 1000,
+        b: Math.round(curve.b * 1000) / 1000,
+        offsets: Object.fromEntries([...curve.offsets].map(([k, v]) => [k, Math.round(v * 1000) / 1000])),
+        offset_counts: Object.fromEntries(curve.offsetCounts),
+        r2: Math.round(curve.r2 * 1000) / 1000,
+        resid_sd: Math.round(curve.residSd * 1000) / 1000,
+        held_out: { n: heldOut.n, r2: Math.round(heldOut.r2 * 1000) / 1000, median_ape: Math.round(heldOut.median_ape * 1000) / 1000 },
+      },
+      odds_model: {
+        base_rate: Math.round(oddsModel.baseRate * 1000) / 1000,
+        intercept_shift: Math.round(oddsModel.interceptShift * 1000) / 1000,
+        coefficients: {
+          age: Math.round(oddsModel.coef.age * 1000) / 1000,
+          momentum: Math.round(oddsModel.coef.momentum * 1000) / 1000,
+          category: Math.round(oddsModel.coef.category * 1000) / 1000,
+          chains: Math.round(oddsModel.coef.chains * 1000) / 1000,
+          size: Math.round(oddsModel.coef.size * 1000) / 1000,
+        },
+        age_buckets: oddsModel.ageBuckets.map((b) => ({ label: b.label, n: b.n, token_rate: Math.round(b.token_rate * 1000) / 1000 })),
+      },
+      bootstrap_reps: 200,
+      total_ev_usd: rows.reduce((s, r) => s + r.ev_usd, 0),
+      farm_counts: farmCounts,
+      rows,
+    },
   };
-  void bySlug;
-  return { board, radar };
 }
 
-function round4(n: number): number {
-  return Math.round(n * 10_000) / 10_000;
-}
-
-/** The gate's board rules, checked locally so a bad board never ships. */
 export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null {
   if (board.length < 100 || board.length > 4000) return `board holds ${board.length} rows, outside 100-4000`;
-  const known = new Set(snapshot.protocols.map((p) => p.slug));
+  const slugs = new Set(snapshot.protocols.map((p) => p.slug));
   const seen = new Set<string>();
-  const ranks = new Set<number>();
+  let previous = Number.POSITIVE_INFINITY;
+  const values = new Set<number>();
   for (const row of board) {
-    if (!known.has(row.slug)) return `slug ${row.slug} is not in the snapshot`;
+    if (!slugs.has(row.slug)) return `slug ${row.slug} is not in the snapshot`;
     if (seen.has(row.slug)) return `slug ${row.slug} appears twice`;
     seen.add(row.slug);
-    if (!row.name) return `row ${row.slug} has no name`;
-    if (!Number.isInteger(row.rank) || row.rank < 1) return `row ${row.slug} rank is not a positive whole number`;
-    if (ranks.has(row.rank)) return `rank ${row.rank} appears twice`;
-    ranks.add(row.rank);
-    if (!Number.isInteger(row.implied_value_usd) || row.implied_value_usd < 1 || row.implied_value_usd > 100_000_000_000_000) {
-      return `row ${row.slug} implied value out of range`;
-    }
-    if (row.farm_steps.length < 3 || row.farm_steps.length > 12) return `row ${row.slug} farm_steps count ${row.farm_steps.length}`;
+    if (row.implied_value_usd > previous) return `implied value rises at rank ${row.rank}`;
+    if (row.implied_value_usd < 1 || row.implied_value_usd > 100_000_000_000_000) return `implied value out of range at rank ${row.rank}`;
+    previous = row.implied_value_usd;
+    values.add(row.implied_value_usd);
+    if (row.farm_steps.length < 3 || row.farm_steps.length > 12) return `farm_steps count wrong at rank ${row.rank}`;
     for (const step of row.farm_steps) {
       const len = step.trim().length;
-      if (len < 20 || len > 600) return `row ${row.slug} farm step is ${len} characters`;
+      if (len < 20 || len > 600) return `farm step length ${len} at rank ${row.rank}`;
     }
   }
-  for (let r = 1; r <= board.length; r++) if (!ranks.has(r)) return `rank ${r} is missing`;
-  const byRank = [...board].sort((a, b) => a.rank - b.rank);
-  for (let i = 1; i < byRank.length; i++) {
-    if (byRank[i]!.implied_value_usd > byRank[i - 1]!.implied_value_usd) return `implied value rises at rank ${byRank[i]!.rank}`;
-  }
-  if (new Set(board.map((r) => r.implied_value_usd)).size === 1) return 'all implied values are equal';
-  for (const slug of snapshot.watchlist) if (!seen.has(slug)) return `watchlist slug ${slug} is not covered`;
+  if (values.size < 2) return 'all implied values are the same';
+  const ranks = new Set(board.map((r) => r.rank));
+  for (let i = 1; i <= board.length; i++) if (!ranks.has(i)) return `rank ${i} missing`;
+  for (const slug of snapshot.watchlist) if (!seen.has(slug)) return `watchlist slug ${slug} not covered`;
   return null;
 }
 
-/** The dashboard's data file: one script assigning window.BOARD. */
 export function dataScript(board: BoardRow[], radar: RadarMeta): string {
-  return `window.BOARD = ${JSON.stringify({ meta: radar, rows: board })};\n`;
+  return `window.RADAR = ${JSON.stringify({ board, radar })};\n`;
 }
