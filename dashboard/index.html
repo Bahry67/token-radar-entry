@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Launch Radar — protocols with no token yet, ranked by implied value</title>
+<title>Token Launch Radar — pre-token protocols ranked by expected value</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -12,32 +12,47 @@
     <div class="mark" aria-hidden="true"></div>
     <div>
       <h1>Token Launch Radar</h1>
-      <p class="tag">Protocols that record no token yet, ranked by implied launch value — with a farm plan for each.</p>
+      <p class="tag">Every protocol in the snapshot accounted for. The pre-token ones ranked by expected value: a fitted size curve times calibrated launch odds, with a costed farm verdict for each.</p>
     </div>
   </div>
-  <div class="stats" id="stats"></div>
+  <div class="cards" id="cards"></div>
 </header>
 
-<section class="controls" aria-label="Board filters">
-  <label class="ctl grow">Search
-    <input id="q" type="search" placeholder="Name, slug, category or chain…" autocomplete="off">
-  </label>
-  <label class="ctl">Category
-    <select id="cat"></select>
-  </label>
-  <label class="ctl">Chain
-    <select id="chain"></select>
-  </label>
-  <label class="ctl check">
-    <input id="watchOnly" type="checkbox">
-    <span>Watchlist only</span>
-  </label>
+<section class="panel ledger" aria-label="Snapshot ledger">
+  <h2>Snapshot ledger — all <span id="ledger-total"></span> protocols, one lane each</h2>
+  <div class="lanes" id="lanes"></div>
+  <p class="note">Lanes are assigned from the snapshot record alone. A protocol "records no token" when both its gecko_id and symbol are null; that is DefiLlama's record, not proof that no token exists. Bridges and CEX listings are never ranked: they are conduits and venues, not launch candidates. Wrapped, staked, exchange-prefixed and versioned name products are set aside as products of tokens that already trade.</p>
+</section>
+
+<section class="panel controls" aria-label="Board filters">
+  <div class="field grow">
+    <label for="q">Search</label>
+    <input id="q" type="search" placeholder="Name, slug, category or chain..." autocomplete="off">
+  </div>
+  <div class="field">
+    <label for="cat">Category</label>
+    <select id="cat"><option value="">All categories</option></select>
+  </div>
+  <div class="field">
+    <label for="chain">Chain</label>
+    <select id="chain"><option value="">All chains</option></select>
+  </div>
+  <div class="field">
+    <label for="verdict">Farm verdict</label>
+    <select id="verdict">
+      <option value="">All verdicts</option>
+      <option value="FARM">FARM</option>
+      <option value="MARGINAL">MARGINAL</option>
+      <option value="SKIP">SKIP</option>
+    </select>
+  </div>
+  <label class="check"><input id="wl" type="checkbox"> Watchlist only</label>
   <button id="reset" type="button">Reset filters</button>
 </section>
 
-<p class="showing" id="showing" role="status"></p>
+<p class="showing" id="showing"></p>
 
-<main class="boardwrap">
+<main class="panel boardwrap">
   <table id="board">
     <thead>
       <tr>
@@ -48,39 +63,53 @@
         <th data-sort="tvl_usd" class="num sortable">TVL</th>
         <th data-sort="change_7d" class="num sortable">7d</th>
         <th data-sort="age_days" class="num sortable">Tokenless age</th>
-        <th data-sort="implied_value_usd" class="num sortable">Implied value</th>
-        <th class="barcol">Value scale</th>
+        <th data-sort="fitted_value_usd" class="num sortable">Fitted value</th>
+        <th data-sort="odds" class="num sortable">Launch odds</th>
+        <th data-sort="ev_usd" class="num sortable">Expected value</th>
+        <th data-sort="net_per_hour_usd" class="num sortable">Farm verdict</th>
       </tr>
     </thead>
     <tbody id="rows"></tbody>
   </table>
-  <p class="empty" id="empty" hidden>No protocol matches these filters. Try widening the category or chain, or reset the filters.</p>
+  <p class="empty" id="empty" hidden>No protocols match these filters. Try clearing the search or choosing another category.</p>
 </main>
 
-<section class="method" id="method">
-  <h2>How the implied value is built</h2>
-  <p>Every value on this board comes from the sealed snapshot's own figures — nothing is hardcoded by name:</p>
-  <p class="formula">implied value = TVL × category multiple × momentum × age factor × breadth</p>
-  <ul>
-    <li><strong>Category multiple</strong> — fully-diluted value a dollar of TVL tends to support. Trading-fee categories price richer (Derivatives 1.8×, Dexs 1.6×, Prediction Market 2.0×) than passive yield (Yield 1.1×) or bridges (0.8–0.9×), because fees, not parked capital, are what a token captures.</li>
-    <li><strong>Momentum</strong> — 1 + 0.5 × the 7-day TVL change (clamped to −40%…+60%). A protocol growing 20% this week is priced 10% richer than its TVL alone suggests. Unreported growth counts as neutral.</li>
-    <li><strong>Age factor</strong> — 0.85 + 0.30 × (1 − e<sup>−age/365</sup>). A year tokenless adds launch pressure and a track record to price; the effect saturates near 1.15× instead of growing forever.</li>
-    <li><strong>Breadth</strong> — +2% per extra chain, capped at +20%. Multi-chain presence is distribution a future token can actually use.</li>
-  </ul>
-  <p>Only protocols whose snapshot record shows <em>no token</em> (no market cap, no CoinGecko id, no symbol) are ranked, and wrapped or staked products of tokens that already trade (a wrapped-BTC ticker, an exchange's staked ETH) are excluded by name and category, as are exchanges and versioned pools. Protocols whose token already trades are counted and set aside — this board is for launches still to come. The house watchlist (TVL ≥ $50M, no token, not a wrapped or staked product) is covered in full and marked <span class="wtag">W</span>; the rest of the board is the highest-TVL tokenless protocols below that floor — the early radar. Chips flag what a farmer scans for: <strong>HOT</strong> (≥ +10% TVL this week), <strong>2Y+ TOKENLESS</strong>, and multi-chain breadth.</p>
-  <h2>How to read this board</h2>
-  <p>Rank is the model's claim, not a prediction: it says what a token <em>would</em> be worth if the protocol's record stayed as it is, never whether or when one is issued. Click any row for the full math and the farm plan. Farm steps describe what farmers typically do to be visible to a future distribution, with realistic costs and time budgets; they are not financial advice and nothing here promises an airdrop.</p>
+<section class="panel method" aria-label="Methodology">
+  <h2>How the ranking is built</h2>
+  <div class="method-grid">
+    <div>
+      <h3>1. Fitted size curve</h3>
+      <p id="fit-text"></p>
+      <p>The curve is fit in logs, so exp(mu) is a median; fitted values use the lognormal mean exp(mu + sigma&sup2;/2). Held-out metrics describe the curve's median predictions, the stricter test. A slope below 1 means big protocols support less market cap per TVL dollar than small ones, which is what the peers show.</p>
+    </div>
+    <div>
+      <h3>2. Launch odds from peer records</h3>
+      <p id="odds-text"></p>
+      <p>Odds are a propensity, not a promise: they measure how much a tokenless protocol resembles peers that did launch. Protocols that stayed tokenless for years are survivors, so age alone never pushes odds near 100%.</p>
+    </div>
+    <div>
+      <h3>3. Expected value and rank ranges</h3>
+      <p>Expected value = fitted value &times; launch odds. The board ranks by expected value, and the implied value on the board is that expected value. Rank ranges come from resampling the size curve's residuals 200 times and re-ranking: a wide range means the curve cannot separate that protocol from its neighbours, and the honest answer is a band, not a point.</p>
+    </div>
+    <div>
+      <h3>4. Costed farm verdicts</h3>
+      <p>Each verdict assumes a mid-size farmer: an allocation share tabled per category, a 40% chance the activity lands inside the eventual allocation, a 12-week campaign, and per-category setup/gas costs and weekly hours. Expected net per hour = (EV &times; share &times; 40% &minus; costs) / campaign hours. FARM at $25/hour or more, MARGINAL at $5 or more, otherwise SKIP. Change the assumptions and some verdicts flip; the detail view shows every input.</p>
+    </div>
+  </div>
+  <h3>Peer evidence: share of protocols recording a token, by age</h3>
+  <div class="buckets" id="buckets"></div>
+  <h3>Limitations</h3>
+  <p>The size curve explains only part of peer market caps (see the held-out R&sup2;), so fitted values are order-of-magnitude estimates, and the rank ranges say so. The snapshot is one fetch: TVL, growth and token records are as of the snapshot date, and a protocol may have launched since. Odds are cross-sectional propensities from peer records, not a forecast of any single launch. Farm verdicts price a typical mid-size farmer; a whale or a Sybil farm faces different math. Nothing here is financial advice.</p>
 </section>
 
 <footer>
-  <p id="footmeta"></p>
-  <p>Implied values are this entry's model estimates from the snapshot figures. Protocols are described as recording no token on DefiLlama's record, which is not proof that none exists.</p>
+  <p id="foot"></p>
 </footer>
 
 <div class="scrim" id="scrim" hidden>
-  <div class="detail" role="dialog" aria-modal="true" aria-labelledby="dname">
-    <button class="close" id="dclose" type="button" aria-label="Close detail">×</button>
-    <div id="dbody"></div>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="d-title">
+    <button class="close" id="d-close" type="button" aria-label="Close detail view">&times;</button>
+    <div id="d-body"></div>
   </div>
 </div>
 
