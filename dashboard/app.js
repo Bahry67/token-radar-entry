@@ -74,22 +74,19 @@
     }).join('');
 
     var offsets = Object.keys(fit.offsets || {}).map(function (k) {
-      var dev = (fit.slope_devs || {})[k] || 0;
-      return k + ' ' + (fit.offsets[k] > 0 ? '+' : '') + fit.offsets[k].toFixed(2) + ' / slope ' + (dev > 0 ? '+' : '') + dev.toFixed(2) + ' (n=' + fit.offset_counts[k] + ')';
+      return k + ' ' + (fit.offsets[k] > 0 ? '+' : '') + fit.offsets[k].toFixed(2) + ' (n=' + fit.offset_counts[k] + ')';
     }).join(', ');
-    var equation = 'log(mcap) = ' + fit.a.toFixed(2) + ' + ' + fit.b.toFixed(2) + ' × log(TVL) ' +
-      (fit.mom_coef < 0 ? '− ' : '+ ') + Math.abs(fit.mom_coef).toFixed(2) + ' × momentum';
+    var equation = 'log(mcap) = ' + fit.a.toFixed(2) + ' + ' + fit.b.toFixed(2) + ' × log(TVL) + category offset';
     el('fit-text').textContent =
-      'Fitted jointly by ridge regression on the ' + fit.peers + ' snapshot protocols that record a market cap: ' + equation +
-      ', with shrunk category offsets and category-by-size slope deviations (' + offsets + '), then winsorized (residuals clipped at ' +
-      fit.winsor_sd + ' sd, refit). Momentum is the seven-day TVL change clamped to [−30%, +50%]; its negative sign says TVL spikes outrun token value among peers. In-sample R² ' +
+      'Fitted by least squares on the ' + fit.peers + ' snapshot protocols that record a market cap: ' + equation +
+      ', with per-category intercept offsets shrunk by n/(n+6) where a category has at least 8 peers (' + offsets + '). The fitted value answers what a protocol would be worth if a token launched — a function of size and category — so seven-day momentum enters the launch odds below, not the fitted value. In-sample R² ' +
       fit.r2.toFixed(2) + '; held out (every fifth peer by slug, curve refit without them): R² ' +
       held.r2.toFixed(2) + ', median absolute error ' + pct(held.median_ape || 0) + ' on ' + held.n + ' peers. Residual sd ' +
       fit.resid_sd.toFixed(2) + ' in logs, which is why rank ranges are wide.';
     var fc = radar.farm_counts || {};
     el('modelstrip').textContent =
-      'Model: ' + equation + ' + category terms · fit on ' + fit.peers + ' token peers · held-out R² ' + held.r2.toFixed(2) +
-      ', median error ' + pct(held.median_ape || 0) + ' (n=' + held.n + ') · winsorized at ' + fit.winsor_sd + 'σ · verdicts: ' +
+      'Model: ' + equation + ' · fit on ' + fit.peers + ' token peers · held-out R² ' + held.r2.toFixed(2) +
+      ', median error ' + pct(held.median_ape || 0) + ' (n=' + held.n + ') · all ' + radar.total_protocols + ' snapshot protocols accounted · verdicts: ' +
       fc.FARM + ' FARM / ' + fc.MARGINAL + ' MARGINAL / ' + fc.SKIP + ' SKIP';
     var om = radar.odds_model || {};
     var coef = om.coefficients || {};
@@ -135,7 +132,7 @@
     el('ps-model').textContent =
       'Snapshot ' + radar.as_of + ': ' + radar.total_protocols + ' protocols accounted (' + radar.ranked_size + ' ranked pre-token, watchlist ' +
       radar.watchlist_size + '/' + radar.watchlist_size + ' covered). Size curve on ' + fit.peers + ' token peers: log(mcap) = ' + fit.a.toFixed(2) +
-      ' + ' + fit.b.toFixed(2) + ' × log(TVL) − ' + Math.abs(fit.mom_coef).toFixed(2) + ' × momentum + category terms; held-out R² ' +
+      ' + ' + fit.b.toFixed(2) + ' × log(TVL) + category offset; held-out R² ' +
       held.r2.toFixed(2) + ', median error ' + pct(held.median_ape || 0) + ' (n=' + held.n + '). Total expected value ' + money(radar.total_ev_usd || 0) + '.';
     el('ps-counts').textContent = 'Farm verdicts: ' + fc.FARM + ' FARM · ' + fc.MARGINAL + ' MARGINAL · ' + fc.SKIP + ' SKIP (mid-size farmer, 12-week campaign; FARM ≥ $25/h, MARGINAL ≥ $5/h).';
     el('ps-rows').innerHTML = rows.slice(0, 10).map(function (r) {
@@ -238,7 +235,7 @@
   };
 
   function whyRank(r) {
-    var fp = r.fit_parts || { size: 0, momentum: 0, category: 0 };
+    var fp = r.fit_parts || { size: 0, category: 0 };
     var f = r.odds_factors;
     var drivers = [];
     var sizeRatio = r.fitted_value_usd / medianFitted;
@@ -246,22 +243,13 @@
       score: Math.abs(Math.log(sizeRatio)),
       text: '<b>Size.</b> TVL ' + money(r.tvl_usd) + ' puts its fitted value at ' + money(r.fitted_value_usd) + ', ' +
         (sizeRatio >= 1 ? sizeRatio.toFixed(1) + '× the board median fitted value (' + money(medianFitted) + ')' : 'only ' + sizeRatio.toFixed(2) + '× the board median fitted value (' + money(medianFitted) + ')') +
-        '. The size term contributes ' + fp.size.toFixed(2) + ' in logs before category and momentum adjustments.',
+        '. The size term contributes ' + (fp.size > 0 ? '+' : '') + fp.size.toFixed(2) + ' in logs relative to the average peer, before the category adjustment.',
     });
-    if (Math.abs(fp.momentum) > 0.05) {
-      drivers.push({
-        score: Math.abs(fp.momentum),
-        text: '<b>Momentum adjustment ×' + Math.exp(fp.momentum).toFixed(2) + '.</b> Its seven-day TVL change is ' +
-          (r.change_7d == null ? 'unreported (counted as 0)' : (r.change_7d > 0 ? '+' : '') + r.change_7d.toFixed(1) + '%') +
-          ', contributing ' + (fp.momentum > 0 ? '+' : '') + fp.momentum.toFixed(2) + ' in logs. Peers whose TVL just spiked carry less market cap per TVL dollar, so the curve ' +
-          (fp.momentum < 0 ? 'discounts fast growers' : 'lifts protocols whose TVL recently fell, because peer market caps lag TVL drops') + '.',
-      });
-    }
     if (Math.abs(fp.category) > 0.05) {
       drivers.push({
         score: Math.abs(fp.category),
         text: '<b>Category adjustment ×' + Math.exp(fp.category).toFixed(2) + '.</b> ' + esc(r.category) + ' peers trade ' +
-          (fp.category > 0 ? 'above' : 'below') + ' the shared size curve at this TVL (offset plus slope deviation, ' +
+          (fp.category > 0 ? 'above' : 'below') + ' the shared size curve at this TVL (shrunk category offset, ' +
           (fp.category > 0 ? '+' : '') + fp.category.toFixed(2) + ' in logs), which ' + (fp.category > 0 ? 'raises' : 'lowers') + ' the fitted value.',
       });
     }
@@ -298,11 +286,9 @@
     if (!r) return;
     var fit = radar.fit || {};
     var offset = (fit.offsets || {})[r.category];
-    var slopeDev = (fit.slope_devs || {})[r.category];
     var smearing = fit.resid_sd ? (fit.resid_sd * fit.resid_sd) / 2 : 0;
     var logTvl = Math.log(r.tvl_usd);
-    var fp = r.fit_parts || { size: 0, momentum: 0, category: 0 };
-    var momUsed = Math.max(-30, Math.min(50, r.change_7d == null ? 0 : r.change_7d)) / 100;
+    var fp = r.fit_parts || { size: 0, category: 0 };
     var f = r.odds_factors;
     var farm = r.farm;
     el('d-body').innerHTML =
@@ -315,10 +301,10 @@
       '<span>Tokenless age <b>' + ageText(r.age_days) + '</b></span><span>Rank range (10–90%) <b>#' + r.rank_lo + '–' + r.rank_hi + '</b></span></div>' +
       whyRank(r) +
       '<h3>Expected value math</h3><div class="math"><table>' +
-      '<tr><td>Size curve</td><td class="num">log(mcap) = ' + fit.a.toFixed(2) + ' + ' + fit.b.toFixed(2) + ' × log(TVL) ' + (fit.mom_coef < 0 ? '− ' : '+ ') + Math.abs(fit.mom_coef).toFixed(2) + ' × momentum' + (offset != null ? ' + ' + offset.toFixed(2) + ' (' + esc(r.category) + ' offset)' : '') + (slopeDev != null ? ' ' + (slopeDev > 0 ? '+' : '−') + ' ' + Math.abs(slopeDev).toFixed(2) + ' × (log TVL − ' + fit.x_mean.toFixed(2) + ')' : '') + '</td></tr>' +
-      '<tr><td>Size term (intercept + slope × log TVL)</td><td class="num">' + fp.size.toFixed(2) + ' (log TVL ' + logTvl.toFixed(2) + ')</td></tr>' +
-      '<tr><td>Momentum term (' + fit.mom_coef.toFixed(2) + ' × ' + momUsed.toFixed(2) + ')</td><td class="num">' + (fp.momentum > 0 ? '+' : '') + fp.momentum.toFixed(2) + ' (×' + Math.exp(fp.momentum).toFixed(2) + ')</td></tr>' +
-      '<tr><td>Category term (offset + slope deviation)</td><td class="num">' + (fp.category > 0 ? '+' : '') + fp.category.toFixed(2) + ' (×' + Math.exp(fp.category).toFixed(2) + ')</td></tr>' +
+      '<tr><td>Size curve</td><td class="num">log(mcap) = ' + fit.a.toFixed(2) + ' + ' + fit.b.toFixed(2) + ' × log(TVL)' + (offset != null ? ' + ' + offset.toFixed(2) + ' (' + esc(r.category) + ' offset)' : '') + '</td></tr>' +
+      '<tr><td>Base (curve value at the average peer)</td><td class="num">' + (fit.a + fit.b * fit.x_mean).toFixed(2) + '</td></tr>' +
+      '<tr><td>Size term (slope × (log TVL − peer mean ' + fit.x_mean.toFixed(2) + '))</td><td class="num">' + (fp.size > 0 ? '+' : '') + fp.size.toFixed(2) + ' (log TVL ' + logTvl.toFixed(2) + ')</td></tr>' +
+      '<tr><td>Category term (shrunk offset)</td><td class="num">' + (fp.category > 0 ? '+' : '') + fp.category.toFixed(2) + ' (×' + Math.exp(fp.category).toFixed(2) + ')</td></tr>' +
       '<tr><td>Lognormal mean correction</td><td class="num">+ ' + smearing.toFixed(2) + ' (sigma²/2)</td></tr>' +
       '<tr><td>Fitted value if it launched today</td><td class="num"><b>' + money(r.fitted_value_usd) + '</b></td></tr>' +
       '<tr><td>Launch odds (peer propensity)</td><td class="num"><b>' + pct(r.odds, 1) + '</b></td></tr>' +
