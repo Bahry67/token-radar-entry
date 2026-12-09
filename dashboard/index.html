@@ -18,6 +18,15 @@
   <div class="cards" id="cards"></div>
 </header>
 
+<section class="panel spotlight" aria-label="Top 10 spotlight">
+  <div class="spot-head">
+    <h2>Top 10 spotlight — the strongest expected values on the board</h2>
+    <p class="modelstrip" id="modelstrip"></p>
+  </div>
+  <div class="spotgrid" id="spotlight"></div>
+  <p class="note">Expected value = fitted value &times; launch odds. Fitted value comes from the size curve fitted on the snapshot's token peers (held-out tested, metrics in the strip above); odds measure how much a tokenless protocol resembles peers that did launch. Click any card for its full model math and farm plan. Rank ranges are the bootstrap 10–90% band: wide ranges mean the curve cannot separate neighbours, so read ranks as bands, not points.</p>
+</section>
+
 <section class="panel ledger" aria-label="Snapshot ledger">
   <h2>Snapshot ledger — all <span id="ledger-total"></span> protocols, one lane each</h2>
   <div class="lanes" id="lanes"></div>
@@ -80,7 +89,7 @@
     <div>
       <h3>1. Fitted size curve</h3>
       <p id="fit-text"></p>
-      <p>The curve is fit in logs, so exp(mu) is a median; fitted values use the lognormal mean exp(mu + sigma&sup2;/2). Held-out metrics describe the curve's median predictions, the stricter test. A slope below 1 means big protocols support less market cap per TVL dollar than small ones, which is what the peers show.</p>
+      <p>The curve is fit jointly by ridge regression: log TVL, seven-day momentum, and per-category offsets and slope deviations (categories with at least 8 peers), with the category terms shrunk toward the shared curve. Residuals beyond 2.5 standard deviations are clipped and the curve refit, so a few extreme peers cannot drag it. The momentum coefficient is negative: peers whose TVL just spiked carry less market cap per TVL dollar, because TVL moves before token value follows. The curve is fit in logs, so exp(mu) is a median; fitted values use the lognormal mean exp(mu + sigma&sup2;/2). Held-out metrics describe the curve's median predictions, the stricter test. A slope below 1 means big protocols support less market cap per TVL dollar than small ones, which is what the peers show.</p>
     </div>
     <div>
       <h3>2. Launch odds from peer records</h3>
@@ -93,13 +102,24 @@
     </div>
     <div>
       <h3>4. Costed farm verdicts</h3>
-      <p>Each verdict assumes a mid-size farmer: an allocation share tabled per category, a 40% chance the activity lands inside the eventual allocation, a 12-week campaign, and per-category setup/gas costs and weekly hours. Expected net per hour = (EV &times; share &times; 40% &minus; costs) / campaign hours. FARM at $25/hour or more, MARGINAL at $5 or more, otherwise SKIP. Change the assumptions and some verdicts flip; the detail view shows every input.</p>
+      <p>Each verdict assumes a mid-size farmer: an allocation share tabled per category, a 40% chance the activity lands inside the eventual allocation, a 12-week campaign, and per-category setup/gas costs and weekly hours. Expected net per hour = (EV &times; share &times; 40% &minus; costs) / campaign hours. FARM at $25/hour or more, MARGINAL at $5 or more, otherwise SKIP. Every verdict carries a sensitivity pair — net per hour if the allocation share halves or doubles — so a reader can see how close the verdict is to flipping. Farm steps name the cheapest chain the protocol runs on, that chain's fee reality, and capital sized against the protocol's own TVL. Change the assumptions and some verdicts flip; the detail view shows every input.</p>
     </div>
   </div>
   <h3>Peer evidence: share of protocols recording a token, by age</h3>
   <div class="buckets" id="buckets"></div>
   <h3>Limitations</h3>
   <p>The size curve explains only part of peer market caps (see the held-out R&sup2;), so fitted values are order-of-magnitude estimates, and the rank ranges say so. The snapshot is one fetch: TVL, growth and token records are as of the snapshot date, and a protocol may have launched since. Odds are cross-sectional propensities from peer records, not a forecast of any single launch. Farm verdicts price a typical mid-size farmer; a whale or a Sybil farm faces different math. Nothing here is financial advice.</p>
+</section>
+
+<section class="print-summary" aria-label="Print summary">
+  <h2>Token Launch Radar — summary</h2>
+  <p id="ps-model"></p>
+  <p id="ps-counts"></p>
+  <table class="ps-table">
+    <thead><tr><th>Rank</th><th>Protocol</th><th>Category</th><th class="num">TVL</th><th class="num">Fitted</th><th class="num">Odds</th><th class="num">Expected value</th><th>Verdict</th></tr></thead>
+    <tbody id="ps-rows"></tbody>
+  </table>
+  <p class="note">Full board, farm plans and model math are in the interactive dashboard. Implied value = expected value = fitted value &times; launch odds; both are model estimates from the sealed snapshot, not promises. Nothing here is financial advice.</p>
 </section>
 
 <footer>
