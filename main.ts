@@ -1,12 +1,12 @@
-// Token launch radar entry v3 (token-radar-01, Node 22 standard library only).
+// Token launch radar entry v4 (token-radar-01, Node 22 standard library only).
 //
 // Reads the sealed DefiLlama snapshot and ranks every pre-token protocol by
-// expected value: a jointly fitted size curve (log mcap on log TVL, seven-day
-// momentum, shrunk category offsets and category-by-size slope deviations,
-// winsorized and held-out tested) times calibrated launch odds, with
-// bootstrap rank ranges and costed farm verdicts carrying share sensitivity.
-// Writes board.json, data.js, copies dashboard/ and screenshots/, and writes
-// dossier.json from the vendored library.
+// expected value: a fitted size curve (log mcap on log TVL over token peers
+// with shrunk category offsets, held-out tested) times calibrated launch
+// odds, with bootstrap rank ranges, per-row fitted-value decompositions and
+// costed farm verdicts carrying share sensitivity. Writes board.json,
+// data.js, copies dashboard/ and screenshots/, and writes dossier.json from
+// the vendored library.
 //
 // Local run:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../kit/token-radar-01-kit/input/snapshot.json
@@ -109,7 +109,7 @@ writeFileSync(join(out, 'dossier.json'), dossier);
 const top = board.slice(0, 3).map((r) => `#${r.rank} ${r.name}`).join(', ');
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ledger ranked ${radar.ledger.ranked} / has-token ${radar.ledger.has_token} / bridges ${radar.ledger.bridges} / cex ${radar.ledger.cex} / products ${radar.ledger.products}\n` +
-    `token radar: size curve on ${radar.fit.peers} peers: log(mcap) = ${radar.fit.a} + ${radar.fit.b} * log(TVL) + ${radar.fit.mom_coef} * momentum + category terms, R^2 ${radar.fit.r2}, held-out R^2 ${radar.fit.held_out.r2} median APE ${(radar.fit.held_out.median_ape * 100).toFixed(0)}% (n=${radar.fit.held_out.n})\n` +
+    `token radar: size curve on ${radar.fit.peers} peers: log(mcap) = ${radar.fit.a} + ${radar.fit.b} * log(TVL) + category offsets, R^2 ${radar.fit.r2}, held-out R^2 ${radar.fit.held_out.r2} median APE ${(radar.fit.held_out.median_ape * 100).toFixed(0)}% (n=${radar.fit.held_out.n})\n` +
     `token radar: ${board.length} rows ranked by EV, verdicts FARM ${radar.farm_counts.FARM} / MARGINAL ${radar.farm_counts.MARGINAL} / SKIP ${radar.farm_counts.SKIP}\n` +
     `token radar: top of the board: ${top}\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${dashFiles.length} files, ${dashBytes} bytes), screenshots/ (${shots.length} images), dossier.json (${Buffer.byteLength(dossier)} bytes) to ${out}\n`,
