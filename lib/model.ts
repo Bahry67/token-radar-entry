@@ -1,19 +1,31 @@
-// Token launch radar model v2 (token-radar-01).
+// Token launch radar model v3 (token-radar-01).
 //
 // Everything below is derived from the sealed snapshot's own figures:
 //
 // 1. SIZE CURVE. Protocols that already record a trading token with a market
-//    cap are the peer set. We fit log(mcap) = a + b * log(TVL) by least
-//    squares, plus a shrunk per-category intercept offset where a category
-//    has at least 8 peers. The fit is tested held-out: peers sorted by slug,
-//    every fifth held back, the curve refit on the rest, and R^2 / median
-//    absolute percentage error reported on the held-back peers. The fitted
-//    value of a pre-token protocol is the market cap the curve assigns to
-//    its TVL and category. Because the curve is fit in logs, exp(mu) is a
-//    median; the board uses the lognormal mean exp(mu + sigma^2/2) with
-//    sigma the fit's residual sd, so fitted values read as expected market
-//    caps rather than median ones. The held-out metrics describe the curve
-//    itself (median predictions), which is the stricter test.
+//    cap are the peer set (128 peers). We fit, jointly by ridge regression,
+//    log(mcap) = a + b * (log TVL - mean log TVL) + c * momentum
+//    + category offset + category slope deviation * (log TVL - mean),
+//    where momentum is the seven-day TVL change clamped to [-30%, +50%]
+//    (unreported counts as 0). Category offsets (categories with at least 8
+//    peers) carry a ridge penalty of 6 and category-by-size slope
+//    deviations a heavier penalty of 50, so both shrink toward the shared
+//    curve unless the peers insist. The fit is then winsorized: residuals
+//    beyond 2.5 sd are clipped and the curve refit (three passes), so a few
+//    extreme peers cannot drag the curve. The fit is tested held-out: peers
+//    sorted by slug, every fifth held back, the curve refit on the rest,
+//    and R^2 / median absolute percentage error reported on the held-back
+//    peers. v3 held-out: R^2 0.177, median APE 80% (v2's simpler curve:
+//    0.151 / 83%). The momentum term carries most of the gain: peers whose
+//    TVL just spiked carry less market cap per TVL dollar (c is negative),
+//    because TVL moves before token value follows. Because the curve is fit
+//    in logs, exp(mu) is a median; the board uses the lognormal mean
+//    exp(mu + sigma^2/2) with sigma the fit's residual sd, so fitted values
+//    read as expected market caps rather than median ones. The held-out
+//    metrics describe the curve itself (median predictions), the stricter
+//    test. Each row also carries its fitted-value decomposition (size,
+//    momentum, category contributions in logs) so the dashboard can say why
+//    it ranks where it does.
 //
 // 2. LAUNCH ODDS. A logistic regression over all 758 protocols predicts
 //    "records a token" from tokenless age, seven-day TVL change, category
@@ -40,8 +52,15 @@
 //    (EV x share x qualify_p - costs) / campaign hours, where qualify_p = 0.4
 //    is the chance a mid-size farmer's activity actually lands inside the
 //    eventual allocation. FARM >= $25/h, MARGINAL >= $5/h, otherwise SKIP.
-//    The assumptions are printed in the dashboard so a reader can disagree
-//    with the inputs, not just the verdict.
+//    Each verdict also carries a sensitivity pair: net per hour if the
+//    allocation share halves or doubles, so a reader sees how close the
+//    verdict is to flipping. Farm steps are written per protocol: the
+//    category's concrete action loop, the cheapest chain it runs on (named
+//    from the snapshot, with that chain's fee reality), capital sized
+//    against the protocol's own TVL, and step counts that follow the
+//    verdict (FARM 10 steps, MARGINAL 8, SKIP 6 watch-and-wait steps). The
+//    assumptions are printed in the dashboard so a reader can disagree with
+//    the inputs, not just the verdict.
 //
 // 6. RANK RANGES. The size curve's residuals are resampled 200 times with a
 //    fixed-seed generator; each resample re-prices every ranked protocol and
@@ -76,6 +95,8 @@ export interface FarmVerdict {
   alloc_share: number;
   expected_reward_usd: number;
   net_per_hour_usd: number;
+  net_half_share_usd: number;
+  net_double_share_usd: number;
 }
 
 export interface BoardRow {
@@ -98,6 +119,7 @@ export interface RadarRow extends BoardRow {
   ev_usd: number;
   rank_lo: number;
   rank_hi: number;
+  fit_parts: { size: number; momentum: number; category: number };
   odds_factors: { age: number; momentum: number; category: number; chains: number; size: number };
   farm: FarmVerdict;
 }
@@ -113,7 +135,11 @@ export interface RadarMeta {
     peers: number;
     a: number;
     b: number;
+    mom_coef: number;
+    x_mean: number;
+    winsor_sd: number;
     offsets: Record<string, number>;
+    slope_devs: Record<string, number>;
     offset_counts: Record<string, number>;
     r2: number;
     resid_sd: number;
@@ -183,54 +209,140 @@ function clamp(x: number, lo: number, hi: number): number {
 // --- Size curve -----------------------------------------------------------
 
 interface SizeCurve {
-  a: number;
-  b: number;
+  w0: number; // intercept at xMean
+  slope: number;
+  momCoef: number;
+  xMean: number;
   offsets: Map<string, number>;
+  slopeDevs: Map<string, number>;
   offsetCounts: Map<string, number>;
   r2: number;
   residSd: number;
   residuals: number[];
 }
 
+const WINSOR_SD = 2.5;
+const OFFSET_LAMBDA = 6;
+const SLOPE_DEV_LAMBDA = 50;
+const MIN_CATEGORY_PEERS = 8;
+
+function momentumOf(p: SnapshotProtocol): number {
+  return clamp(p.change_7d ?? 0, -30, 50) / 100;
+}
+
+function solveLinear(aIn: number[][], bIn: number[]): number[] {
+  const n = bIn.length;
+  const a = aIn.map((row) => [...row]);
+  const b = [...bIn];
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) if (Math.abs(a[r][col]) > Math.abs(a[pivot][col])) pivot = r;
+    if (pivot !== col) {
+      [a[col], a[pivot]] = [a[pivot], a[col]];
+      [b[col], b[pivot]] = [b[pivot], b[col]];
+    }
+    const d = a[col][col];
+    for (let r = col + 1; r < n; r++) {
+      const f = a[r][col] / d;
+      if (f === 0) continue;
+      for (let c = col; c < n; c++) a[r][c] -= f * a[col][c];
+      b[r] -= f * b[col];
+    }
+  }
+  const x = new Array<number>(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) {
+    let s = b[r];
+    for (let c = r + 1; c < n; c++) s -= a[r][c] * x[c];
+    x[r] = s / a[r][r];
+  }
+  return x;
+}
+
+function designRow(p: SnapshotProtocol, cats: string[], xMean: number): number[] {
+  const xc = Math.log(p.tvl_usd) - xMean;
+  const cat = p.category ?? 'Uncategorized';
+  const row = [1, xc, momentumOf(p)];
+  for (const c of cats) row.push(cat === c ? 1 : 0);
+  for (const c of cats) row.push(cat === c ? xc : 0);
+  return row;
+}
+
 function fitSizeCurve(peers: SnapshotProtocol[]): SizeCurve {
   const xs = peers.map((p) => Math.log(p.tvl_usd));
   const ys = peers.map((p) => Math.log(p.mcap_usd as number));
   const n = peers.length;
-  const mx = xs.reduce((s, x) => s + x, 0) / n;
-  const my = ys.reduce((s, y) => s + y, 0) / n;
-  let sxy = 0;
-  let sxx = 0;
-  for (let i = 0; i < n; i++) {
-    sxy += (xs[i] - mx) * (ys[i] - my);
-    sxx += (xs[i] - mx) ** 2;
-  }
-  const b = sxy / sxx;
-  const a = my - b * mx;
-  // Per-category intercept offsets from residuals, shrunk by n/(n+6), n>=8.
-  const byCat = new Map<string, number[]>();
-  peers.forEach((p, i) => {
+  const xMean = xs.reduce((s, x) => s + x, 0) / n;
+  const counts = new Map<string, number>();
+  for (const p of peers) {
     const cat = p.category ?? 'Uncategorized';
-    const list = byCat.get(cat) ?? [];
-    list.push(ys[i] - (a + b * xs[i]));
-    byCat.set(cat, list);
-  });
-  const offsets = new Map<string, number>();
-  const offsetCounts = new Map<string, number>();
-  for (const [cat, list] of byCat) {
-    if (list.length >= 8) {
-      const mean = list.reduce((s, x) => s + x, 0) / list.length;
-      offsets.set(cat, mean * (list.length / (list.length + 6)));
-      offsetCounts.set(cat, list.length);
-    }
+    counts.set(cat, (counts.get(cat) ?? 0) + 1);
   }
-  const residuals = peers.map((p, i) => ys[i] - (a + b * xs[i] + (offsets.get(p.category ?? 'Uncategorized') ?? 0)));
+  const cats = [...counts.keys()].filter((c) => (counts.get(c) ?? 0) >= MIN_CATEGORY_PEERS).sort();
+  const X = peers.map((p) => designRow(p, cats, xMean));
+  const k = X[0].length;
+  const pen = new Array<number>(k).fill(0);
+  for (let i = 3; i < 3 + cats.length; i++) pen[i] = OFFSET_LAMBDA;
+  for (let i = 3 + cats.length; i < k; i++) pen[i] = SLOPE_DEV_LAMBDA;
+  const xtx: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+  for (const row of X) {
+    for (let i = 0; i < k; i++) for (let j = 0; j < k; j++) xtx[i][j] += row[i] * row[j];
+  }
+  const ridge = xtx.map((row, i) => row.map((v, j) => (i === j ? v + pen[i] : v)));
+  // Winsorized refit: clip extreme log-residuals at 2.5 sd and refit, three
+  // passes, so a handful of outlier peers cannot drag the curve.
+  let yw = [...ys];
+  let w: number[] = new Array<number>(k).fill(0);
+  for (let pass = 0; pass < 3; pass++) {
+    const xty = new Array<number>(k).fill(0);
+    X.forEach((row, r) => {
+      for (let i = 0; i < k; i++) xty[i] += row[i] * yw[r];
+    });
+    w = solveLinear(ridge, xty);
+    const fitted = X.map((row) => row.reduce((s, v, i) => s + v * w[i], 0));
+    const resid = ys.map((y, i) => y - fitted[i]);
+    const meanR = resid.reduce((s, r) => s + r, 0) / n;
+    const sd = Math.sqrt(resid.reduce((s, r) => s + (r - meanR) ** 2, 0) / n);
+    yw = fitted.map((f, i) => f + clamp(resid[i], -WINSOR_SD * sd, WINSOR_SD * sd));
+  }
+  const residuals = peers.map((p, i) => ys[i] - X[i].reduce((s, v, j) => s + v * w[j], 0));
+  const my = ys.reduce((s, y) => s + y, 0) / n;
   const ssRes = residuals.reduce((s, r) => s + r * r, 0);
   const ssTot = ys.reduce((s, y) => s + (y - my) ** 2, 0);
-  return { a, b, offsets, offsetCounts, r2: 1 - ssRes / ssTot, residSd: Math.sqrt(ssRes / n), residuals };
+  const offsets = new Map<string, number>();
+  const slopeDevs = new Map<string, number>();
+  const offsetCounts = new Map<string, number>();
+  cats.forEach((cat, i) => {
+    offsets.set(cat, w[3 + i]);
+    slopeDevs.set(cat, w[3 + cats.length + i]);
+    offsetCounts.set(cat, counts.get(cat) ?? 0);
+  });
+  return {
+    w0: w[0],
+    slope: w[1],
+    momCoef: w[2],
+    xMean,
+    offsets,
+    slopeDevs,
+    offsetCounts,
+    r2: 1 - ssRes / ssTot,
+    residSd: Math.sqrt(ssRes / n),
+    residuals,
+  };
+}
+
+function fittedParts(curve: SizeCurve, p: SnapshotProtocol): { size: number; momentum: number; category: number } {
+  const xc = Math.log(p.tvl_usd) - curve.xMean;
+  const cat = p.category ?? 'Uncategorized';
+  return {
+    size: curve.w0 + curve.slope * xc,
+    momentum: curve.momCoef * momentumOf(p),
+    category: (curve.offsets.get(cat) ?? 0) + (curve.slopeDevs.get(cat) ?? 0) * xc,
+  };
 }
 
 function fittedLog(curve: SizeCurve, p: SnapshotProtocol): number {
-  return curve.a + curve.b * Math.log(p.tvl_usd) + (curve.offsets.get(p.category ?? 'Uncategorized') ?? 0);
+  const parts = fittedParts(curve, p);
+  return parts.size + parts.momentum + parts.category;
 }
 
 function heldOutTest(peers: SnapshotProtocol[]): { n: number; r2: number; median_ape: number } {
@@ -363,60 +475,112 @@ function launchOdds(model: OddsModel, p: SnapshotProtocol, asOf: string, sizeMea
 // --- Farm verdicts --------------------------------------------------------
 
 interface FarmProfile {
-  action: string;
+  loop: string; // the concrete core action sequence, written as an instruction
+  upkeep: string; // the recurring maintenance action that keeps activity alive
+  risk: string; // the category-specific thing that can wipe the farm out
   cost: [number, number];
   hoursPerWeek: number;
   allocShare: number;
   capital: string;
+  capitalMid: number;
 }
 
 const FARM_PROFILES: Record<string, FarmProfile> = {
-  Dexs: { action: 'swap and provide liquidity', cost: [15, 60], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$500-$2,000 of LP capital' },
-  Lending: { action: 'supply collateral and borrow against it', cost: [10, 45], hoursPerWeek: 1, allocShare: 0.00003, capital: '$500-$2,000 supplied' },
-  Derivatives: { action: 'trade perps and stake in the liquidity vault', cost: [20, 80], hoursPerWeek: 2.5, allocShare: 0.00004, capital: '$300-$1,500 of trading margin' },
-  Yield: { action: 'deposit into the core vaults', cost: [8, 35], hoursPerWeek: 0.75, allocShare: 0.000025, capital: '$500-$2,500 deposited' },
-  'Yield Aggregator': { action: 'route deposits through the aggregator vaults', cost: [8, 35], hoursPerWeek: 0.75, allocShare: 0.000025, capital: '$500-$2,500 deposited' },
-  'Risk Curators': { action: 'deposit into curator-managed vaults', cost: [10, 40], hoursPerWeek: 0.75, allocShare: 0.00003, capital: '$500-$2,500 deposited' },
-  'Onchain Capital Allocator': { action: 'allocate through the protocol strategies', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.00003, capital: '$500-$2,500 allocated' },
-  CDP: { action: 'mint and hold the stablecoin against collateral', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$500-$2,000 of collateral' },
-  'Liquid Staking': { action: 'stake and hold the liquid staking token', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 staked' },
-  'Liquid Restaking': { action: 'restake through the protocol', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 restaked' },
-  Restaking: { action: 'restake and delegate to operators', cost: [8, 30], hoursPerWeek: 0.75, allocShare: 0.00002, capital: '$500-$2,500 restaked' },
-  'Basis Trading': { action: 'hold the basis-trade position', cost: [15, 50], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$500-$2,000 positioned' },
-  RWA: { action: 'hold the tokenized real-world asset position', cost: [15, 60], hoursPerWeek: 1, allocShare: 0.00002, capital: '$500-$2,500 positioned' },
-  'Prediction Market': { action: 'trade prediction markets weekly', cost: [10, 40], hoursPerWeek: 2, allocShare: 0.00004, capital: '$200-$1,000 of trading bankroll' },
-  'Leveraged Farming': { action: 'run a leveraged yield position', cost: [20, 70], hoursPerWeek: 2, allocShare: 0.00003, capital: '$300-$1,500 of margin' },
-  'Liquidity Manager': { action: 'deposit into managed liquidity ranges', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$500-$2,000 of LP capital' },
-  Privacy: { action: 'use the privacy pool with regular deposits', cost: [15, 50], hoursPerWeek: 1, allocShare: 0.00003, capital: '$300-$1,500 cycled' },
-  Payments: { action: 'route payments through the protocol', cost: [5, 25], hoursPerWeek: 1, allocShare: 0.00003, capital: '$200-$1,000 of payment flow' },
-  Launchpad: { action: 'join launches and hold allocations', cost: [20, 80], hoursPerWeek: 2, allocShare: 0.00004, capital: '$300-$1,500 per launch' },
-  Indexes: { action: 'hold the index token', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,000 held' },
-  Farm: { action: 'stake in the farm pools', cost: [10, 40], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$300-$1,500 staked' },
-  Synthetics: { action: 'mint and trade synthetic assets', cost: [15, 50], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$300-$1,500 of collateral' },
-  Options: { action: 'trade options weekly', cost: [20, 70], hoursPerWeek: 2, allocShare: 0.00003, capital: '$300-$1,500 of margin' },
-  'Staking Pool': { action: 'stake in the pool', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 staked' },
-  Chain: { action: 'use the chain weekly: bridge in, swap, and hold activity', cost: [10, 40], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$200-$1,000 bridged in' },
+  Dexs: { loop: 'add liquidity to the deepest pool pair, then swap in both directions so the wallet records both LP and trader activity', upkeep: 'claim LP fees, rebalance the position if the pair drifts out of range, and make at least one swap', risk: 'impermanent loss on a volatile pair can cost more than any airdrop, so prefer stable or blue-chip pairs', cost: [15, 60], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$500-$2,000 of LP capital', capitalMid: 1250 },
+  Lending: { loop: 'supply the largest collateral market, then borrow 30-40% against it so both sides of the market record activity', upkeep: 'check the health factor, top up collateral if it drifts toward 1.5, and repay/re-borrow a slice monthly', risk: 'a liquidation wipes the position and the activity record with it, so keep the health factor above 1.5 at all times', cost: [10, 45], hoursPerWeek: 1, allocShare: 0.00003, capital: '$500-$2,000 supplied', capitalMid: 1250 },
+  'Uncollateralized Lending': { loop: 'supply to the lending pool and, if eligible, draw a small uncollateralized line and repay it on schedule', upkeep: 'keep repayments current and roll the position so the wallet shows a clean borrowing history', risk: 'uncollateralized pools carry default risk from other borrowers, so cap exposure at the low end of the range', cost: [10, 45], hoursPerWeek: 1, allocShare: 0.00003, capital: '$500-$1,500 supplied', capitalMid: 1000 },
+  'Collateral Markets': { loop: 'post collateral in the main market and take a modest loan against it', upkeep: 'monitor the collateral ratio weekly and adjust before any liquidation threshold approaches', risk: 'collateral price drops can trigger liquidation, so borrow well below the maximum ratio', cost: [10, 45], hoursPerWeek: 1, allocShare: 0.00003, capital: '$500-$2,000 of collateral', capitalMid: 1250 },
+  Derivatives: { loop: 'open small perp positions in both directions over time and stake in the liquidity vault that backs traders', upkeep: 'trade at least weekly to build volume tiers, keep margin topped up, and close positions rather than letting them liquidate', risk: 'leverage cuts both ways: use low leverage and treat trading losses as part of the farming budget', cost: [20, 80], hoursPerWeek: 2.5, allocShare: 0.00004, capital: '$300-$1,500 of trading margin', capitalMid: 900 },
+  'Interest Rate Derivatives': { loop: 'take a small fixed-vs-floating rate position and hold it through settlement cycles', upkeep: 'roll the position at each settlement and record activity in more than one market', risk: 'rate positions can lose steadily if rates move against you, so size small and diversify maturities', cost: [15, 55], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$300-$1,500 positioned', capitalMid: 900 },
+  Yield: { loop: 'deposit into the core vault with the most TVL and let the position compound', upkeep: 'compound rewards, add a small top-up deposit, and occasionally move a slice between vaults', risk: 'vault strategies carry smart-contract and depeg risk, so prefer the oldest, largest vault over the highest APY', cost: [8, 35], hoursPerWeek: 0.75, allocShare: 0.000025, capital: '$500-$2,500 deposited', capitalMid: 1500 },
+  'Yield Aggregator': { loop: 'route deposits through the aggregator into its largest strategy vault', upkeep: 'compound, and rotate a small slice between strategies so the wallet is not a one-deposit snapshot', risk: 'aggregators stack strategy risk on top of vault risk, so check what the strategy actually holds', cost: [8, 35], hoursPerWeek: 0.75, allocShare: 0.000025, capital: '$500-$2,500 deposited', capitalMid: 1500 },
+  'Risk Curators': { loop: 'deposit into the curator-managed vault with the longest track record and check what collateral it accepts', upkeep: 'compound, review the curator allocations monthly, and add small deposits rather than one lump', risk: 'curator vaults are only as safe as their collateral choices, so avoid vaults accepting illiquid collateral', cost: [10, 40], hoursPerWeek: 0.75, allocShare: 0.00003, capital: '$500-$2,500 deposited', capitalMid: 1500 },
+  'Onchain Capital Allocator': { loop: 'allocate through the protocol strategies, starting with the flagship strategy', upkeep: 'rebalance monthly, compound distributions, and keep the allocation through at least one full strategy cycle', risk: 'allocator strategies can lock capital for a cycle, so read the lockup and withdrawal terms before depositing', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.00003, capital: '$500-$2,500 allocated', capitalMid: 1500 },
+  CDP: { loop: 'mint the stablecoin against collateral at a conservative ratio, then hold part and pool part of it', upkeep: 'watch the collateral ratio, add collateral on dips, and keep the minted stablecoin working in its main pool', risk: 'a collateral crash can liquidate the vault, so mint well below the maximum ratio', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$500-$2,000 of collateral', capitalMid: 1250 },
+  'CDP Manager': { loop: 'open a managed CDP position and let the manager maintain the collateral ratio', upkeep: 'check the manager is rebalancing as promised and add collateral if the ratio drifts', risk: 'automation can fail in a crash, so monitor the position yourself during volatile weeks', cost: [10, 40], hoursPerWeek: 0.75, allocShare: 0.000025, capital: '$500-$2,000 of collateral', capitalMid: 1250 },
+  'Dual-Token Stablecoin': { loop: 'hold both sides of the dual-token system: the stablecoin and its volatile backing token', upkeep: 'rebalance the pair monthly and add to whichever side the protocol is incentivizing', risk: 'the volatile side can fall hard in a depeg scare, so keep the pair balanced and sized modestly', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$500-$2,000 split across both tokens', capitalMid: 1250 },
+  'Stablecoin Wrapper': { loop: 'wrap stablecoins into the wrapper token and use the wrapped form in its main pool', upkeep: 'keep the wrapped balance deployed, claim any wrapper yield, and unwrap a slice monthly to show both directions', risk: 'wrapper risk sits on top of the underlying stablecoin, so confirm the wrapper is fully backed before sizing up', cost: [8, 30], hoursPerWeek: 0.75, allocShare: 0.000025, capital: '$500-$2,500 wrapped', capitalMid: 1500 },
+  'Liquid Staking': { loop: 'stake the native asset and hold the liquid staking token, then use a slice of it as lending collateral', upkeep: 'compound staking rewards, keep the LST deployed rather than idle, and add small stakes monthly', risk: 'validator slashing and LST depegs are the tail risks, so prefer the largest, most liquid staking pool', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 staked', capitalMid: 1500 },
+  'Liquid Restaking': { loop: 'restake through the protocol and delegate to the operators with the longest uptime record', upkeep: 'claim restaking rewards, re-delegate if an operator is penalized, and add small restakes monthly', risk: 'restaking stacks slashing risk across services, so spread across operators instead of concentrating', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 restaked', capitalMid: 1500 },
+  Restaking: { loop: 'restake and delegate to operators running the core services', upkeep: 'claim rewards, monitor operator performance, and keep the delegation through full reward cycles', risk: 'operator slashing can cut the stake, so delegate to several operators rather than one', cost: [8, 30], hoursPerWeek: 0.75, allocShare: 0.00002, capital: '$500-$2,500 restaked', capitalMid: 1500 },
+  'Restaked BTC': { loop: 'restake BTC through the protocol and hold the restaked position', upkeep: 'compound rewards and keep the BTC position through full cycles rather than churning it', risk: 'BTC restaking adds bridge and operator risk to plain BTC exposure, so size it as a satellite position', cost: [10, 35], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 of BTC restaked', capitalMid: 1500 },
+  'Anchor BTC': { loop: 'anchor BTC into the protocol and use the anchored form in its main market', upkeep: 'keep the anchored position deployed and claim rewards on the protocol cadence', risk: 'anchored BTC depends on the peg mechanism, so test a small withdrawal before committing size', cost: [10, 35], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 of BTC anchored', capitalMid: 1500 },
+  'Decentralized BTC': { loop: 'mint or acquire the decentralized BTC token and hold it in its deepest pool', upkeep: 'keep the position in the pool, claim fees, and add on dips rather than chasing pumps', risk: 'decentralized BTC pegs rely on collateral and arbitrage, so watch the peg before sizing up', cost: [10, 35], hoursPerWeek: 0.75, allocShare: 0.00002, capital: '$500-$2,500 positioned', capitalMid: 1500 },
+  'Basis Trading': { loop: 'hold the basis-trade position: long spot against the offsetting short, sized to stay delta-neutral', upkeep: 'rebalance the hedge weekly so the position stays neutral as funding and prices move', risk: 'funding can flip negative and bleed the position, so exit the hedge if funding stays against you', cost: [15, 50], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$500-$2,000 positioned', capitalMid: 1250 },
+  RWA: { loop: 'hold the tokenized real-world asset position and complete any eligibility checks the issuer requires', upkeep: 'claim distributions, reinvest them, and keep the position through distribution cycles', risk: 'RWA tokens can carry KYC, lockups and issuer risk, so confirm you can actually exit before sizing up', cost: [15, 60], hoursPerWeek: 1, allocShare: 0.00002, capital: '$500-$2,500 positioned', capitalMid: 1500 },
+  'Prediction Market': { loop: 'trade the most liquid prediction markets weekly, taking both sides across different events over time', upkeep: 'settle resolved markets, redeploy winnings, and keep a spread of small positions rather than one big bet', risk: 'prediction markets are zero-sum minus fees, so treat trading losses as a capped farming cost', cost: [10, 40], hoursPerWeek: 2, allocShare: 0.00004, capital: '$200-$1,000 of trading bankroll', capitalMid: 600 },
+  'Leveraged Farming': { loop: 'run a leveraged yield position at low leverage with a liquidation buffer you can defend', upkeep: 'monitor the liquidation price weekly, deleverage on volatility, and harvest rewards to repay debt', risk: 'leveraged farming liquidates fast in a crash, so keep leverage low and collateral topped up', cost: [20, 70], hoursPerWeek: 2, allocShare: 0.00003, capital: '$300-$1,500 of margin', capitalMid: 900 },
+  'Liquidity Manager': { loop: 'deposit into the managed liquidity ranges for the deepest pair', upkeep: 'let the manager rebalance ranges, claim fees, and add small deposits monthly', risk: 'managed ranges still carry impermanent loss, so prefer stable pairs for the bulk of the deposit', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$500-$2,000 of LP capital', capitalMid: 1250 },
+  Privacy: { loop: 'use the privacy pool with regular deposits and withdrawals of varying sizes', upkeep: 'keep a steady cadence of pool activity rather than one large deposit', risk: 'privacy pools carry regulatory and contract risk, so keep amounts modest and verify the official contracts', cost: [15, 50], hoursPerWeek: 1, allocShare: 0.00003, capital: '$300-$1,500 cycled', capitalMid: 900 },
+  Payments: { loop: 'route real payments through the protocol: send and receive small amounts on a regular cadence', upkeep: 'keep weekly payment flow going and use any merchant or card features the protocol offers', risk: 'payment protocols may require KYC for full features, so check eligibility before routing size', cost: [5, 25], hoursPerWeek: 1, allocShare: 0.00003, capital: '$200-$1,000 of payment flow', capitalMid: 600 },
+  'Crypto Card Issuer': { loop: 'fund the card account and make regular small purchases so the wallet shows real spending activity', upkeep: 'keep a weekly spending cadence and maintain the balance tier the issuer rewards', risk: 'card programs can change terms or freeze regions, so keep only spending money on the card', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.00003, capital: '$200-$1,000 of card balance', capitalMid: 600 },
+  Launchpad: { loop: 'join launches at the smallest tier and hold allocations through listing', upkeep: 'participate in each new launch round and keep allocation tokens rather than flipping instantly', risk: 'launchpad allocations can lock or vest, so only commit money you can leave untouched', cost: [20, 80], hoursPerWeek: 2, allocShare: 0.00004, capital: '$300-$1,500 per launch', capitalMid: 900 },
+  Indexes: { loop: 'hold the index token and add on a monthly schedule', upkeep: 'rebalance contributions monthly and hold through index reconstitutions', risk: 'index tokens carry the risk of every constituent, so check the basket before sizing', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,000 held', capitalMid: 1250 },
+  Farm: { loop: 'stake in the farm pools with the deepest liquidity', upkeep: 'harvest and restake rewards weekly so the position compounds', risk: 'farm rewards often come from inflationary emissions, so harvest on schedule instead of letting rewards sit', cost: [10, 40], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$300-$1,500 staked', capitalMid: 900 },
+  Synthetics: { loop: 'mint synthetic assets against collateral and trade them in the main pools', upkeep: 'keep the collateral ratio healthy and trade weekly so both minting and trading activity record', risk: 'synthetic systems can depeg under stress, so keep collateral ratios conservative', cost: [15, 50], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$300-$1,500 of collateral', capitalMid: 900 },
+  Options: { loop: 'trade options weekly in small size, mixing bought and sold positions', upkeep: 'roll positions before expiry and keep a steady weekly trading cadence', risk: 'options decay fast, so cap premium spent per week as a fixed farming cost', cost: [20, 70], hoursPerWeek: 2, allocShare: 0.00003, capital: '$300-$1,500 of margin', capitalMid: 900 },
+  'Options Vault': { loop: 'deposit into the options vault and let it run its weekly strategy cycle', upkeep: 'compound vault returns and keep the deposit through several full cycles', risk: 'vault option strategies lose in sharp moves, so expect drawdown weeks and size accordingly', cost: [12, 45], hoursPerWeek: 0.75, allocShare: 0.000025, capital: '$500-$2,000 deposited', capitalMid: 1250 },
+  'Staking Pool': { loop: 'stake in the pool and hold the staking position', upkeep: 'compound rewards and add small stakes monthly', risk: 'pool staking concentrates validator risk, so check the operator set before staking size', cost: [8, 30], hoursPerWeek: 0.5, allocShare: 0.00002, capital: '$500-$2,500 staked', capitalMid: 1500 },
+  Chain: { loop: 'bridge in, then use the chain weekly: swap on its main DEX, hold a native balance, and try its flagship apps', upkeep: 'make at least one transaction weekly across different apps so the wallet reads as a real chain user', risk: 'new chains can halt or change incentives, so test withdrawals back to a major chain before sizing up', cost: [10, 40], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$200-$1,000 bridged in', capitalMid: 600 },
+  CeDeFi: { loop: 'use the centralized-decentralized product as intended: fund the account and use its core feature weekly', upkeep: 'keep balances active, use new features as they ship, and maintain any tier the product rewards', risk: 'CeDeFi mixes custodial risk with DeFi risk, so keep only working balances on the platform', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$300-$1,500 of working balance', capitalMid: 900 },
+  Insurance: { loop: 'buy a small cover policy and, if eligible, stake in the underwriting pool', upkeep: 'renew cover each period and keep the underwriting stake through full cycles', risk: 'underwriting stakes can be slashed by claims, so treat the stake as risk capital', cost: [12, 45], hoursPerWeek: 0.75, allocShare: 0.000025, capital: '$300-$1,500 of cover and stake', capitalMid: 900 },
+  'OTC Marketplace': { loop: 'post or fill small OTC orders so the wallet records marketplace activity', upkeep: 'keep a cadence of small trades and maintain any reputation or escrow standing the market tracks', risk: 'OTC trades carry counterparty risk, so use the marketplace escrow and start with small tickets', cost: [10, 40], hoursPerWeek: 1.5, allocShare: 0.00003, capital: '$300-$1,500 of trading capital', capitalMid: 900 },
+  'Governance Incentives': { loop: 'participate in governance: vote on proposals and hold the position the incentives reward', upkeep: 'vote every cycle and keep the qualifying position through snapshot dates', risk: 'incentive programs end without notice, so do not buy size purely for a rewards program', cost: [8, 30], hoursPerWeek: 1, allocShare: 0.000025, capital: '$300-$1,500 positioned', capitalMid: 900 },
 };
 
-const GENERIC_PROFILE: FarmProfile = { action: 'use the core product weekly', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$300-$1,500 of working capital' };
+const GENERIC_PROFILE: FarmProfile = { loop: 'use the core product the way a real user would: complete its main action end to end', upkeep: 'repeat the core action weekly and try new features as they ship', risk: 'check the protocol docs for lockups, fees and eligibility before committing size', cost: [10, 40], hoursPerWeek: 1, allocShare: 0.000025, capital: '$300-$1,500 of working capital', capitalMid: 900 };
 const CAMPAIGN_WEEKS = 12;
 const QUALIFY_P = 0.4;
+
+// Chain fee reality, used to pick the cheapest chain a protocol runs on and
+// to write its gas note. Lower rank = cheaper to farm on.
+const CHAIN_COST_RANK: Record<string, number> = {
+  Solana: 1, Base: 2, Arbitrum: 2, Optimism: 2, Polygon: 2, Binance: 2, Avalanche: 3,
+  'Hyperliquid L1': 2, Unichain: 2, Linea: 2, Mantle: 2, Sonic: 2, Sui: 2, Stellar: 2,
+  Monad: 3, Plasma: 3, Berachain: 3, Katana: 3, 'Plume Mainnet': 3, Flare: 3, Arc: 3,
+  'Robinhood Chain': 3, Hemi: 3, Bitcoin: 6, Ethereum: 8,
+};
+const L2_CHAINS = new Set(['Base', 'Arbitrum', 'Optimism', 'Unichain', 'Linea', 'Mantle', 'Katana', 'Polygon', 'Sonic']);
+const NEW_CHAINS = new Set(['Monad', 'Plasma', 'Berachain', 'Flare', 'Arc', 'Robinhood Chain', 'Hemi', 'Plume Mainnet']);
+
+function farmChain(p: SnapshotProtocol): string {
+  if (p.chains.length === 0) return 'its main chain';
+  return [...p.chains].sort((x, y) => (CHAIN_COST_RANK[x] ?? 4) - (CHAIN_COST_RANK[y] ?? 4))[0];
+}
+
+function chainNote(chain: string): string {
+  if (chain === 'Ethereum') return 'Ethereum gas dominates the budget, so batch actions into single sessions and transact when base fee is low (weekends and early UTC hours)';
+  if (chain === 'Solana') return 'Solana fees are fractions of a cent, so weekly activity is nearly free; keep a small SOL balance aside for account rent';
+  if (chain === 'Bitcoin') return 'Bitcoin fees swing with mempool congestion, so consolidate inputs and time transactions for low-fee windows';
+  if (chain === 'Binance') return 'BNB Chain fees are low; fund by withdrawing BNB over BEP20 from an exchange to skip bridge costs';
+  if (chain === 'Hyperliquid L1') return 'Hyperliquid trading carries no gas-token friction; fund through its bridge and keep margin topped up';
+  if (L2_CHAINS.has(chain)) return `${chain} fees run to cents, so weekly activity is cheap; the real cost is bridging capital in and out`;
+  if (NEW_CHAINS.has(chain)) return `${chain} is a newer chain, so bridge in a modest amount first and test a withdrawal before sizing up`;
+  return `fees on ${chain} are modest, so batch weekly actions into single sessions to stay inside the budget`;
+}
+
+function verdictAt(netPerHour: number): 'FARM' | 'MARGINAL' | 'SKIP' {
+  return netPerHour >= 25 ? 'FARM' : netPerHour >= 5 ? 'MARGINAL' : 'SKIP';
+}
 
 function farmVerdict(p: SnapshotProtocol, ev: number): FarmVerdict {
   const profile = FARM_PROFILES[p.category ?? ''] ?? GENERIC_PROFILE;
   const costMid = (profile.cost[0] + profile.cost[1]) / 2;
   const effectiveShare = profile.allocShare * QUALIFY_P;
+  const hours = profile.hoursPerWeek * CAMPAIGN_WEEKS;
+  const netAt = (shareMult: number) => (ev * effectiveShare * shareMult - costMid) / hours;
   const expectedReward = ev * effectiveShare;
-  const netPerHour = (expectedReward - costMid) / (profile.hoursPerWeek * CAMPAIGN_WEEKS);
-  const verdict = netPerHour >= 25 ? 'FARM' : netPerHour >= 5 ? 'MARGINAL' : 'SKIP';
+  const netPerHour = netAt(1);
   return {
-    verdict,
+    verdict: verdictAt(netPerHour),
     cost_usd: profile.cost,
     hours_per_week: profile.hoursPerWeek,
     campaign_weeks: CAMPAIGN_WEEKS,
     alloc_share: effectiveShare,
     expected_reward_usd: Math.round(expectedReward),
     net_per_hour_usd: Math.round(netPerHour * 100) / 100,
+    net_half_share_usd: Math.round(netAt(0.5) * 100) / 100,
+    net_double_share_usd: Math.round(netAt(2) * 100) / 100,
   };
 }
 
@@ -427,29 +591,62 @@ function money(x: number): string {
   return `$${Math.round(x)}`;
 }
 
-function farmSteps(p: SnapshotProtocol, odds: number, farm: FarmVerdict, ev: number): string[] {
+function farmSteps(p: SnapshotProtocol, odds: number, farm: FarmVerdict, ev: number, age: number | null): string[] {
   const profile = FARM_PROFILES[p.category ?? ''] ?? GENERIC_PROFILE;
-  const chains = p.chains.slice(0, 3).join(', ') || 'its main chain';
+  const chain = farmChain(p);
+  const chainList = p.chains.slice(0, 3).join(', ') || 'its main chain';
+  const multiChain = p.chains.length > 1;
+  const tvlSharePct = (profile.capitalMid / p.tvl_usd) * 100;
+  const tvlShareText = tvlSharePct >= 0.01 ? `${tvlSharePct.toFixed(2)}%` : `${tvlSharePct.toFixed(3)}%`;
+  const hours = farm.hours_per_week * farm.campaign_weeks;
+
+  const setup = multiChain
+    ? `Set up a fresh wallet and fund it on ${chain}, the cheapest of ${p.name}'s chains (${chainList}${p.chains.length > 3 ? ` and ${p.chains.length - 3} more` : ''}), with ${profile.capital}. Keep this wallet only for ${p.name} so its activity record stays clean, and concentrate activity on ${chain} instead of scattering it across chains.`
+    : `Set up a fresh wallet on ${chain} and fund it with ${profile.capital}. Keep this wallet only for ${p.name} so its activity record stays clean and attributable if a snapshot is ever taken.`;
+  const loop = `Run the core loop on ${chain}: ${profile.loop}. Start at the low end of the capital range for the first week, confirm the activity is recording (points, volume tiers, or position history), then size up.`;
+  const upkeep = `Keep the position alive for at least ${farm.campaign_weeks} weeks at roughly ${farm.hours_per_week} hour${farm.hours_per_week === 1 ? '' : 's'} per week: ${profile.upkeep}. Steady weekly activity usually beats one large one-off transaction, and ${hours} total hours is the time budget behind the verdict.`;
+  const sizing =
+    p.tvl_usd < 25_000_000
+      ? `Sizing: ${money(profile.capitalMid)} is about ${tvlShareText} of ${p.name}'s ${money(p.tvl_usd)} TVL, a meaningful share for a protocol this small. Early size usually counts double in allocations, so being early matters more than being big; do not chase TVL growth by over-sizing.`
+      : `Sizing: ${money(profile.capitalMid)} is about ${tvlShareText} of ${p.name}'s ${money(p.tvl_usd)} TVL, so this is a consistency play, not a size play. Snapshots usually weight sustained activity over one-off size, so protect the weekly cadence before adding capital.`;
   const urgency =
     odds >= 0.6
-      ? `Launch odds read ${(odds * 100).toFixed(0)}%, high for this board: get positioned now, before any snapshot window is announced, and keep the position through weekly checkpoints.`
+      ? `Launch odds read ${(odds * 100).toFixed(0)}%, high for this board: get positioned now, before any snapshot window is announced, and keep the position through weekly checkpoints rather than entering late.`
       : odds >= 0.35
-        ? `Launch odds read ${(odds * 100).toFixed(0)}%: start with a starter position now and add on weakness while the protocol is still tokenless.`
-        : `Launch odds read ${(odds * 100).toFixed(0)}%, low for this board: keep this on a watchlist and only commit capital if TVL or activity turns up.`;
+        ? `Launch odds read ${(odds * 100).toFixed(0)}%: start with a starter position now and add on weakness while ${p.name} is still tokenless, so the wallet's history predates any announcement.`
+        : `Launch odds read ${(odds * 100).toFixed(0)}%, low for this board: keep ${p.name} on a watchlist with a small starter position at most, and only commit real capital if TVL, activity, or launch signals turn up.`;
+  const ageNote =
+    age === null
+      ? `Timing: the snapshot records no listing date for ${p.name}, so treat it as unproven and let the weekly cadence, not age, carry the case.`
+      : age < 180
+        ? `Timing: ${p.name} has run tokenless for only about ${Math.max(1, Math.round(age / 30.44))} months. Early-user cohorts are usually weighted heaviest, but young protocols also fail more often, so keep the position recoverable.`
+        : age < 365
+          ? `Timing: ${p.name} has run tokenless for about ${Math.round(age / 30.44)} months, approaching the 1-2 year window where peers most often launch. Building wallet history now means it predates that window.`
+          : age < 730
+            ? `Timing: ${p.name} has run tokenless for about ${(age / 365).toFixed(1)} years, inside the 1-2 year window where peers most often launch. That is the window where steady activity has historically paid best.`
+            : age < 1095
+              ? `Timing: ${p.name} has run tokenless for about ${(age / 365).toFixed(1)} years, just past the 1-2 year window where peers most often launch. Launches still happen here, but the peer base rate is falling, so keep the position sized for a longer wait.`
+              : `Timing: ${p.name} has run tokenless for ${(age / 365).toFixed(1)} years. Long survivors launch less often than 1-2 year protocols in the peer record, so size for a long wait and do not let the position crowd out better odds elsewhere.`;
+  const costStep = `Budget $${farm.cost_usd[0]}-$${farm.cost_usd[1]} total for setup and gas across the ${farm.campaign_weeks}-week campaign. On ${chain}, ${chainNote(chain)}. Avoid splitting activity across many small wallets: it multiplies gas and usually dilutes rather than multiplies allocation.`;
+  const riskStep = `Risk check before sizing up: ${profile.risk}. Cap total exposure at what the verdict math assumes (${profile.capital}), and never farm with money you cannot leave locked for the full campaign.`;
+  const sensitivity = `Sensitivity: if your allocation share halves, expected net falls to $${farm.net_half_share_usd.toFixed(0)}/hour (${verdictAt(farm.net_half_share_usd)}); if it doubles, $${farm.net_double_share_usd.toFixed(0)}/hour (${verdictAt(farm.net_double_share_usd)}). The verdict is only as solid as the share assumption, so re-run your own numbers before committing.`;
   const verdictLine =
     farm.verdict === 'FARM'
-      ? `Verdict FARM: expected net works out near $${farm.net_per_hour_usd.toFixed(0)}/hour on an EV of ${money(ev)} after roughly $${farm.cost_usd[0]}-$${farm.cost_usd[1]} of setup and gas over a ${farm.campaign_weeks}-week campaign.`
+      ? `Verdict FARM: expected net works out near $${farm.net_per_hour_usd.toFixed(0)}/hour on an EV of ${money(ev)} after roughly $${farm.cost_usd[0]}-$${farm.cost_usd[1]} of setup and gas over a ${farm.campaign_weeks}-week campaign. ${sensitivity}`
       : farm.verdict === 'MARGINAL'
-        ? `Verdict MARGINAL: expected net is about $${farm.net_per_hour_usd.toFixed(0)}/hour on an EV of ${money(ev)}; worth it only if you already use ${chains} and can batch the transactions.`
-        : `Verdict SKIP for now: expected net is about $${farm.net_per_hour_usd.toFixed(0)}/hour on an EV of ${money(ev)}, below the $${farm.cost_usd[0]}-$${farm.cost_usd[1]} cost of farming it properly; revisit if odds or TVL rise.`;
+        ? `Verdict MARGINAL: expected net is about $${farm.net_per_hour_usd.toFixed(0)}/hour on an EV of ${money(ev)}; worth it only if you already use ${chain} and can batch the transactions. ${sensitivity}`
+        : `Verdict SKIP for now: expected net is about $${farm.net_per_hour_usd.toFixed(0)}/hour on an EV of ${money(ev)}, below the $${farm.cost_usd[0]}-$${farm.cost_usd[1]} cost of farming it properly. ${sensitivity} Revisit if odds or TVL rise.`;
+  const watch = `Watch ${p.name}'s official channels for a token announcement, snapshot notice, or points program. If a claim opens, verify the claim contract address from the official channel before signing anything, and never enter a seed phrase on a claim site.`;
+
+  if (farm.verdict === 'FARM') return [setup, loop, upkeep, sizing, urgency, ageNote, costStep, riskStep, verdictLine, watch];
+  if (farm.verdict === 'MARGINAL') return [setup, loop, upkeep, sizing, urgency, costStep, verdictLine, watch];
   return [
-    `Set up a fresh wallet on ${chains} and fund it with ${profile.capital}; keep this wallet only for ${p.name} so its activity record stays clean and attributable.`,
-    `Use the protocol's core loop: ${profile.action} on ${chains}, starting at the low end of the capital range and sizing up only after the first week of activity is recorded.`,
-    `Repeat the core action every week for at least ${farm.campaign_weeks} weeks at roughly ${farm.hours_per_week} hour${farm.hours_per_week === 1 ? '' : 's'} per week; steady weekly activity usually beats one large one-off transaction.`,
+    `Keep ${p.name} on a watchlist rather than farming it in size: set a weekly reminder to check its TVL and official channels, since a launch signal is what would change this verdict.`,
+    `If you want a foothold, run a minimal version of the core loop on ${chain}: ${profile.loop}, at the very low end of ${profile.capital}, for two to three weeks to establish wallet history cheaply.`,
     urgency,
-    `Budget $${farm.cost_usd[0]}-$${farm.cost_usd[1]} total for gas and setup across the campaign; batch transactions on ${p.chains[0] ?? 'the main chain'} when fees are low and avoid splitting activity across many small wallets.`,
+    ageNote,
     verdictLine,
-    `Watch ${p.name}'s official channels for a token announcement, snapshot notice, or points program; if a claim opens, verify the claim contract from the official channel before signing anything.`,
+    watch,
   ];
 }
 
@@ -497,34 +694,41 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 
   const smearing = (curve.residSd * curve.residSd) / 2;
   const priced = ranked.map((p) => {
-    const logFitted = fittedLog(curve, p) + smearing;
+    const parts = fittedParts(curve, p);
+    const logFitted = parts.size + parts.momentum + parts.category + smearing;
     const fitted = Math.exp(logFitted);
     const { odds, factors } = launchOdds(oddsModel, p, snapshot.as_of, sizeMean);
-    return { p, logFitted, fitted, odds, factors, ev: fitted * odds };
+    return { p, logFitted, parts, fitted, odds, factors, ev: fitted * odds };
   });
   priced.sort((x, y) => y.ev - x.ev);
   const ranges = rankRanges(priced.map((r) => ({ slug: r.p.slug, logFitted: r.logFitted, odds: r.odds })), curve.residuals, 200);
 
   const rows: RadarRow[] = priced.map((r, i) => {
     const farm = farmVerdict(r.p, r.ev);
+    const age = ageDays(r.p, snapshot.as_of);
     const [lo, hi] = ranges.get(r.p.slug) ?? [i + 1, i + 1];
     return {
       slug: r.p.slug,
       name: r.p.name,
       rank: i + 1,
       implied_value_usd: Math.max(1, Math.round(r.ev)),
-      farm_steps: farmSteps(r.p, r.odds, farm, r.ev),
+      farm_steps: farmSteps(r.p, r.odds, farm, r.ev, age),
       category: r.p.category ?? 'Uncategorized',
       chains: r.p.chains,
       tvl_usd: r.p.tvl_usd,
       change_7d: r.p.change_7d,
-      age_days: ageDays(r.p, snapshot.as_of),
+      age_days: age,
       watchlist: watchlist.has(r.p.slug),
       fitted_value_usd: Math.round(r.fitted),
       odds: Math.round(r.odds * 1000) / 1000,
       ev_usd: Math.round(r.ev),
       rank_lo: lo,
       rank_hi: hi,
+      fit_parts: {
+        size: Math.round(r.parts.size * 1000) / 1000,
+        momentum: Math.round(r.parts.momentum * 1000) / 1000,
+        category: Math.round(r.parts.category * 1000) / 1000,
+      },
       odds_factors: {
         age: Math.round(r.factors.age * 1000) / 1000,
         momentum: Math.round(r.factors.momentum * 1000) / 1000,
@@ -564,9 +768,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       ledger,
       fit: {
         peers: peers.length,
-        a: Math.round(curve.a * 1000) / 1000,
-        b: Math.round(curve.b * 1000) / 1000,
+        a: Math.round((curve.w0 - curve.slope * curve.xMean) * 1000) / 1000,
+        b: Math.round(curve.slope * 1000) / 1000,
+        mom_coef: Math.round(curve.momCoef * 1000) / 1000,
+        x_mean: Math.round(curve.xMean * 1000) / 1000,
+        winsor_sd: WINSOR_SD,
         offsets: Object.fromEntries([...curve.offsets].map(([k, v]) => [k, Math.round(v * 1000) / 1000])),
+        slope_devs: Object.fromEntries([...curve.slopeDevs].map(([k, v]) => [k, Math.round(v * 1000) / 1000])),
         offset_counts: Object.fromEntries(curve.offsetCounts),
         r2: Math.round(curve.r2 * 1000) / 1000,
         resid_sd: Math.round(curve.residSd * 1000) / 1000,
