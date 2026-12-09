@@ -1,31 +1,25 @@
-// Token launch radar model v3 (token-radar-01).
+// Token launch radar model v4 (token-radar-01).
 //
 // Everything below is derived from the sealed snapshot's own figures:
 //
 // 1. SIZE CURVE. Protocols that already record a trading token with a market
-//    cap are the peer set (128 peers). We fit, jointly by ridge regression,
-//    log(mcap) = a + b * (log TVL - mean log TVL) + c * momentum
-//    + category offset + category slope deviation * (log TVL - mean),
-//    where momentum is the seven-day TVL change clamped to [-30%, +50%]
-//    (unreported counts as 0). Category offsets (categories with at least 8
-//    peers) carry a ridge penalty of 6 and category-by-size slope
-//    deviations a heavier penalty of 50, so both shrink toward the shared
-//    curve unless the peers insist. The fit is then winsorized: residuals
-//    beyond 2.5 sd are clipped and the curve refit (three passes), so a few
-//    extreme peers cannot drag the curve. The fit is tested held-out: peers
-//    sorted by slug, every fifth held back, the curve refit on the rest,
-//    and R^2 / median absolute percentage error reported on the held-back
-//    peers. v3 held-out: R^2 0.177, median APE 80% (v2's simpler curve:
-//    0.151 / 83%). The momentum term carries most of the gain: peers whose
-//    TVL just spiked carry less market cap per TVL dollar (c is negative),
-//    because TVL moves before token value follows. Because the curve is fit
-//    in logs, exp(mu) is a median; the board uses the lognormal mean
-//    exp(mu + sigma^2/2) with sigma the fit's residual sd, so fitted values
-//    read as expected market caps rather than median ones. The held-out
-//    metrics describe the curve itself (median predictions), the stricter
-//    test. Each row also carries its fitted-value decomposition (size,
-//    momentum, category contributions in logs) so the dashboard can say why
-//    it ranks where it does.
+//    cap are the peer set. We fit log(mcap) = a + b * log(TVL) by least
+//    squares, plus a shrunk per-category intercept offset where a category
+//    has at least 8 peers. The fit is tested held-out: peers sorted by slug,
+//    every fifth held back, the curve refit on the rest, and R^2 / median
+//    absolute percentage error reported on the held-back peers. Each row
+//    also carries its fitted-value decomposition (size contribution around
+//    the average peer, plus the category offset, in logs) so the dashboard
+//    can say why it ranks where it does. Seven-day momentum is kept out of
+//    the fitted value on purpose: the fitted value answers "what would
+//    this protocol be worth if a token launched", a function of size and
+//    category, while momentum belongs in the launch odds (section 2). The
+//    fitted value of a pre-token protocol is the market cap the curve
+//    assigns to its TVL and category. Because the curve is fit in logs, exp(mu) is a
+//    median; the board uses the lognormal mean exp(mu + sigma^2/2) with
+//    sigma the fit's residual sd, so fitted values read as expected market
+//    caps rather than median ones. The held-out metrics describe the curve
+//    itself (median predictions), which is the stricter test.
 //
 // 2. LAUNCH ODDS. A logistic regression over all 758 protocols predicts
 //    "records a token" from tokenless age, seven-day TVL change, category
@@ -59,8 +53,8 @@
 //    from the snapshot, with that chain's fee reality), capital sized
 //    against the protocol's own TVL, and step counts that follow the
 //    verdict (FARM 10 steps, MARGINAL 8, SKIP 6 watch-and-wait steps). The
-//    assumptions are printed in the dashboard so a reader can disagree with
-//    the inputs, not just the verdict.
+//    assumptions are printed in the dashboard so a reader can disagree
+//    with the inputs, not just the verdict.
 //
 // 6. RANK RANGES. The size curve's residuals are resampled 200 times with a
 //    fixed-seed generator; each resample re-prices every ranked protocol and
@@ -119,7 +113,7 @@ export interface RadarRow extends BoardRow {
   ev_usd: number;
   rank_lo: number;
   rank_hi: number;
-  fit_parts: { size: number; momentum: number; category: number };
+  fit_parts: { size: number; category: number };
   odds_factors: { age: number; momentum: number; category: number; chains: number; size: number };
   farm: FarmVerdict;
 }
@@ -135,11 +129,8 @@ export interface RadarMeta {
     peers: number;
     a: number;
     b: number;
-    mom_coef: number;
     x_mean: number;
-    winsor_sd: number;
     offsets: Record<string, number>;
-    slope_devs: Record<string, number>;
     offset_counts: Record<string, number>;
     r2: number;
     resid_sd: number;
@@ -209,140 +200,67 @@ function clamp(x: number, lo: number, hi: number): number {
 // --- Size curve -----------------------------------------------------------
 
 interface SizeCurve {
-  w0: number; // intercept at xMean
-  slope: number;
-  momCoef: number;
-  xMean: number;
+  a: number;
+  b: number;
+  xMean: number; // mean log TVL of the peer set, centers the size contribution
   offsets: Map<string, number>;
-  slopeDevs: Map<string, number>;
   offsetCounts: Map<string, number>;
   r2: number;
   residSd: number;
   residuals: number[];
 }
 
-const WINSOR_SD = 2.5;
-const OFFSET_LAMBDA = 6;
-const SLOPE_DEV_LAMBDA = 50;
-const MIN_CATEGORY_PEERS = 8;
-
-function momentumOf(p: SnapshotProtocol): number {
-  return clamp(p.change_7d ?? 0, -30, 50) / 100;
-}
-
-function solveLinear(aIn: number[][], bIn: number[]): number[] {
-  const n = bIn.length;
-  const a = aIn.map((row) => [...row]);
-  const b = [...bIn];
-  for (let col = 0; col < n; col++) {
-    let pivot = col;
-    for (let r = col + 1; r < n; r++) if (Math.abs(a[r][col]) > Math.abs(a[pivot][col])) pivot = r;
-    if (pivot !== col) {
-      [a[col], a[pivot]] = [a[pivot], a[col]];
-      [b[col], b[pivot]] = [b[pivot], b[col]];
-    }
-    const d = a[col][col];
-    for (let r = col + 1; r < n; r++) {
-      const f = a[r][col] / d;
-      if (f === 0) continue;
-      for (let c = col; c < n; c++) a[r][c] -= f * a[col][c];
-      b[r] -= f * b[col];
-    }
-  }
-  const x = new Array<number>(n).fill(0);
-  for (let r = n - 1; r >= 0; r--) {
-    let s = b[r];
-    for (let c = r + 1; c < n; c++) s -= a[r][c] * x[c];
-    x[r] = s / a[r][r];
-  }
-  return x;
-}
-
-function designRow(p: SnapshotProtocol, cats: string[], xMean: number): number[] {
-  const xc = Math.log(p.tvl_usd) - xMean;
-  const cat = p.category ?? 'Uncategorized';
-  const row = [1, xc, momentumOf(p)];
-  for (const c of cats) row.push(cat === c ? 1 : 0);
-  for (const c of cats) row.push(cat === c ? xc : 0);
-  return row;
-}
-
 function fitSizeCurve(peers: SnapshotProtocol[]): SizeCurve {
   const xs = peers.map((p) => Math.log(p.tvl_usd));
   const ys = peers.map((p) => Math.log(p.mcap_usd as number));
   const n = peers.length;
-  const xMean = xs.reduce((s, x) => s + x, 0) / n;
-  const counts = new Map<string, number>();
-  for (const p of peers) {
-    const cat = p.category ?? 'Uncategorized';
-    counts.set(cat, (counts.get(cat) ?? 0) + 1);
-  }
-  const cats = [...counts.keys()].filter((c) => (counts.get(c) ?? 0) >= MIN_CATEGORY_PEERS).sort();
-  const X = peers.map((p) => designRow(p, cats, xMean));
-  const k = X[0].length;
-  const pen = new Array<number>(k).fill(0);
-  for (let i = 3; i < 3 + cats.length; i++) pen[i] = OFFSET_LAMBDA;
-  for (let i = 3 + cats.length; i < k; i++) pen[i] = SLOPE_DEV_LAMBDA;
-  const xtx: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
-  for (const row of X) {
-    for (let i = 0; i < k; i++) for (let j = 0; j < k; j++) xtx[i][j] += row[i] * row[j];
-  }
-  const ridge = xtx.map((row, i) => row.map((v, j) => (i === j ? v + pen[i] : v)));
-  // Winsorized refit: clip extreme log-residuals at 2.5 sd and refit, three
-  // passes, so a handful of outlier peers cannot drag the curve.
-  let yw = [...ys];
-  let w: number[] = new Array<number>(k).fill(0);
-  for (let pass = 0; pass < 3; pass++) {
-    const xty = new Array<number>(k).fill(0);
-    X.forEach((row, r) => {
-      for (let i = 0; i < k; i++) xty[i] += row[i] * yw[r];
-    });
-    w = solveLinear(ridge, xty);
-    const fitted = X.map((row) => row.reduce((s, v, i) => s + v * w[i], 0));
-    const resid = ys.map((y, i) => y - fitted[i]);
-    const meanR = resid.reduce((s, r) => s + r, 0) / n;
-    const sd = Math.sqrt(resid.reduce((s, r) => s + (r - meanR) ** 2, 0) / n);
-    yw = fitted.map((f, i) => f + clamp(resid[i], -WINSOR_SD * sd, WINSOR_SD * sd));
-  }
-  const residuals = peers.map((p, i) => ys[i] - X[i].reduce((s, v, j) => s + v * w[j], 0));
+  const mx = xs.reduce((s, x) => s + x, 0) / n;
   const my = ys.reduce((s, y) => s + y, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (xs[i] - mx) * (ys[i] - my);
+    sxx += (xs[i] - mx) ** 2;
+  }
+  const b = sxy / sxx;
+  const a = my - b * mx;
+  // Per-category intercept offsets from residuals, shrunk by n/(n+6), n>=8.
+  const byCat = new Map<string, number[]>();
+  peers.forEach((p, i) => {
+    const cat = p.category ?? 'Uncategorized';
+    const list = byCat.get(cat) ?? [];
+    list.push(ys[i] - (a + b * xs[i]));
+    byCat.set(cat, list);
+  });
+  const offsets = new Map<string, number>();
+  const offsetCounts = new Map<string, number>();
+  for (const [cat, list] of byCat) {
+    if (list.length >= 8) {
+      const mean = list.reduce((s, x) => s + x, 0) / list.length;
+      offsets.set(cat, mean * (list.length / (list.length + 6)));
+      offsetCounts.set(cat, list.length);
+    }
+  }
+  const residuals = peers.map((p, i) => ys[i] - (a + b * xs[i] + (offsets.get(p.category ?? 'Uncategorized') ?? 0)));
   const ssRes = residuals.reduce((s, r) => s + r * r, 0);
   const ssTot = ys.reduce((s, y) => s + (y - my) ** 2, 0);
-  const offsets = new Map<string, number>();
-  const slopeDevs = new Map<string, number>();
-  const offsetCounts = new Map<string, number>();
-  cats.forEach((cat, i) => {
-    offsets.set(cat, w[3 + i]);
-    slopeDevs.set(cat, w[3 + cats.length + i]);
-    offsetCounts.set(cat, counts.get(cat) ?? 0);
-  });
-  return {
-    w0: w[0],
-    slope: w[1],
-    momCoef: w[2],
-    xMean,
-    offsets,
-    slopeDevs,
-    offsetCounts,
-    r2: 1 - ssRes / ssTot,
-    residSd: Math.sqrt(ssRes / n),
-    residuals,
-  };
-}
-
-function fittedParts(curve: SizeCurve, p: SnapshotProtocol): { size: number; momentum: number; category: number } {
-  const xc = Math.log(p.tvl_usd) - curve.xMean;
-  const cat = p.category ?? 'Uncategorized';
-  return {
-    size: curve.w0 + curve.slope * xc,
-    momentum: curve.momCoef * momentumOf(p),
-    category: (curve.offsets.get(cat) ?? 0) + (curve.slopeDevs.get(cat) ?? 0) * xc,
-  };
+  return { a, b, xMean: mx, offsets, offsetCounts, r2: 1 - ssRes / ssTot, residSd: Math.sqrt(ssRes / n), residuals };
 }
 
 function fittedLog(curve: SizeCurve, p: SnapshotProtocol): number {
-  const parts = fittedParts(curve, p);
-  return parts.size + parts.momentum + parts.category;
+  return curve.a + curve.b * Math.log(p.tvl_usd) + (curve.offsets.get(p.category ?? 'Uncategorized') ?? 0);
+}
+
+// Decomposition of the fitted log value around the average peer:
+// fittedLog = (a + b * xMean) + size + category. Momentum deliberately
+// stays out of the fitted value: the fitted value answers "what would this
+// be worth if a token launched", a function of size and category, while
+// seven-day momentum enters the launch odds instead.
+function fittedParts(curve: SizeCurve, p: SnapshotProtocol): { size: number; category: number } {
+  return {
+    size: curve.b * (Math.log(p.tvl_usd) - curve.xMean),
+    category: curve.offsets.get(p.category ?? 'Uncategorized') ?? 0,
+  };
 }
 
 function heldOutTest(peers: SnapshotProtocol[]): { n: number; r2: number; median_ape: number } {
@@ -694,41 +612,35 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 
   const smearing = (curve.residSd * curve.residSd) / 2;
   const priced = ranked.map((p) => {
-    const parts = fittedParts(curve, p);
-    const logFitted = parts.size + parts.momentum + parts.category + smearing;
+    const logFitted = fittedLog(curve, p) + smearing;
     const fitted = Math.exp(logFitted);
     const { odds, factors } = launchOdds(oddsModel, p, snapshot.as_of, sizeMean);
-    return { p, logFitted, parts, fitted, odds, factors, ev: fitted * odds };
+    return { p, logFitted, fitted, odds, factors, ev: fitted * odds };
   });
   priced.sort((x, y) => y.ev - x.ev);
   const ranges = rankRanges(priced.map((r) => ({ slug: r.p.slug, logFitted: r.logFitted, odds: r.odds })), curve.residuals, 200);
 
   const rows: RadarRow[] = priced.map((r, i) => {
     const farm = farmVerdict(r.p, r.ev);
-    const age = ageDays(r.p, snapshot.as_of);
     const [lo, hi] = ranges.get(r.p.slug) ?? [i + 1, i + 1];
     return {
       slug: r.p.slug,
       name: r.p.name,
       rank: i + 1,
       implied_value_usd: Math.max(1, Math.round(r.ev)),
-      farm_steps: farmSteps(r.p, r.odds, farm, r.ev, age),
+      farm_steps: farmSteps(r.p, r.odds, farm, r.ev, ageDays(r.p, snapshot.as_of)),
       category: r.p.category ?? 'Uncategorized',
       chains: r.p.chains,
       tvl_usd: r.p.tvl_usd,
       change_7d: r.p.change_7d,
-      age_days: age,
+      age_days: ageDays(r.p, snapshot.as_of),
       watchlist: watchlist.has(r.p.slug),
       fitted_value_usd: Math.round(r.fitted),
       odds: Math.round(r.odds * 1000) / 1000,
       ev_usd: Math.round(r.ev),
       rank_lo: lo,
       rank_hi: hi,
-      fit_parts: {
-        size: Math.round(r.parts.size * 1000) / 1000,
-        momentum: Math.round(r.parts.momentum * 1000) / 1000,
-        category: Math.round(r.parts.category * 1000) / 1000,
-      },
+      fit_parts: (() => { const fp = fittedParts(curve, r.p); return { size: Math.round(fp.size * 1000) / 1000, category: Math.round(fp.category * 1000) / 1000 }; })(),
       odds_factors: {
         age: Math.round(r.factors.age * 1000) / 1000,
         momentum: Math.round(r.factors.momentum * 1000) / 1000,
@@ -768,13 +680,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       ledger,
       fit: {
         peers: peers.length,
-        a: Math.round((curve.w0 - curve.slope * curve.xMean) * 1000) / 1000,
-        b: Math.round(curve.slope * 1000) / 1000,
-        mom_coef: Math.round(curve.momCoef * 1000) / 1000,
+        a: Math.round(curve.a * 1000) / 1000,
+        b: Math.round(curve.b * 1000) / 1000,
         x_mean: Math.round(curve.xMean * 1000) / 1000,
-        winsor_sd: WINSOR_SD,
         offsets: Object.fromEntries([...curve.offsets].map(([k, v]) => [k, Math.round(v * 1000) / 1000])),
-        slope_devs: Object.fromEntries([...curve.slopeDevs].map(([k, v]) => [k, Math.round(v * 1000) / 1000])),
         offset_counts: Object.fromEntries(curve.offsetCounts),
         r2: Math.round(curve.r2 * 1000) / 1000,
         resid_sd: Math.round(curve.residSd * 1000) / 1000,
